@@ -103,6 +103,8 @@ from downloading bills:
 2. Switch off **Fetch latest bill**.
 3. Click **Submit**.
 
+<img src="docs/images/options-fetch-latest-bill.png" width="500" alt="MyTNB options dialog with the Fetch latest bill toggle">
+
 The integration reloads and stops downloading bills; the bill check day and
 time are ignored. The bill sensors (NEM balance, account summary, meter
 readings) are no longer provided and show as unavailable. You can delete them
