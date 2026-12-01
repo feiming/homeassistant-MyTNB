@@ -9,7 +9,8 @@ smartliving dashboard, and feeds it into Home Assistant.
 - **Sensors**: latest usage (kWh), latest cost (MYR), month-to-date usage and cost.
 - **Latest bill**: the most recent bill PDF is downloaded on a schedule you
   choose (monthly, on the 1st by default; see [Options](#options)), read, and
-  discarded (nothing is stored). Sensors from it:
+  discarded (nothing is stored). This is optional and can be
+  [turned off](#turning-off-bill-fetching). Sensors from it:
 
   | Sensor | On the bill |
   | --- | --- |
@@ -91,6 +92,23 @@ The bill is also fetched once when Home Assistant starts. A bill is recognised
 by its bill date, so the same bill isn't fetched again and a late bill is still
 picked up the day it appears. A failed fetch keeps the previous bill's values
 and is retried on the next poll.
+
+#### Turning off bill fetching
+
+If you only want the smart meter usage and cost, you can stop the integration
+from downloading bills:
+
+1. Go to **Settings → Devices & services → Tenaga Nasional** and click the
+   **⚙ Configure** (gear) icon.
+2. Switch off **Fetch latest bill**.
+3. Click **Submit**.
+
+The integration reloads and stops downloading bills; the bill check day and
+time are ignored. The bill sensors (NEM balance, account summary, meter
+readings) are no longer provided and show as unavailable. You can delete them
+from the entity list if you don't want them around. Usage, cost and the Energy
+dashboard statistics keep updating as before. Switch it back on at any time to
+bring the bill sensors back.
 
 ## Energy dashboard setup
 
