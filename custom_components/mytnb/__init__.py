@@ -104,10 +104,7 @@ def _async_remove_merged_account_device(
     account = coordinator.meter_account()
     if account is None:
         return
-    registry = dr.async_get(hass)
-    device = registry.async_get_device(identifiers={(DOMAIN, account.ca_number)})
-    if device is not None and entry.entry_id in device.config_entries:
-        registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+    _async_remove_account_devices(hass, entry, {account.ca_number})
 
 
 def _async_remove_unselected_accounts(
@@ -124,11 +121,23 @@ def _async_remove_unselected_accounts(
     for entity in er.async_entries_for_config_entry(entities, entry.entry_id):
         if entity.unique_id.split("_", 1)[0] in unselected:
             entities.async_remove(entity.entity_id)
-    devices = dr.async_get(hass)
-    for ca in unselected:
-        device = devices.async_get_device(identifiers={(DOMAIN, ca)})
-        if device is not None and entry.entry_id in device.config_entries:
-            devices.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+    _async_remove_account_devices(hass, entry, unselected)
+
+
+def _async_remove_account_devices(
+    hass: HomeAssistant, entry: MyTNBConfigEntry, ca_numbers: set[str]
+) -> None:
+    """Remove this entry's devices for these CAs.
+
+    Looks through the entry's own devices: newer Home Assistant versions
+    deprecate looking a device up by identifier alone, and removing a config
+    entry from a device.
+    """
+    identifiers = {(DOMAIN, ca) for ca in ca_numbers}
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        if device.identifiers & identifiers:
+            registry.async_remove_device(device.id)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:
