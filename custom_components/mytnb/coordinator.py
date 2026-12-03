@@ -337,11 +337,9 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if not points:
             return
 
-        # Statistics are hourly; sum sub-hourly points into their hour.
-        hourly: dict[datetime, float] = {}
-        for point in points:
-            hour = point.start.replace(minute=0, second=0, microsecond=0)
-            hourly[hour] = hourly.get(hour, 0.0) + point.value
+        hourly = hourly_totals(points)
+        if not hourly:
+            return
 
         # Continue from the last imported statistic so the running sum stays
         # monotonic even though each fetch only covers a sliding window.
@@ -377,6 +375,26 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         )
         async_add_external_statistics(self.hass, metadata, stats)
         _LOGGER.debug("Imported %d statistics into %s", len(stats), statistic_id)
+
+
+def hourly_totals(points: list[EnergyPoint]) -> dict[datetime, float]:
+    """Sum sub-hourly points into their hour (statistics are hourly).
+
+    A last hour with fewer points than the others (23:00 published, 23:30
+    not yet) is left out: imports never revisit an hour, so importing it
+    half-full would undercount it for good. The next poll imports it whole.
+    """
+    hourly: dict[datetime, float] = {}
+    counts: dict[datetime, int] = {}
+    for point in points:
+        hour = point.start.replace(minute=0, second=0, microsecond=0)
+        hourly[hour] = hourly.get(hour, 0.0) + point.value
+        counts[hour] = counts.get(hour, 0) + 1
+    if len(counts) > 1:
+        last = max(counts)
+        if counts[last] < max(counts.values()):
+            del hourly[last]
+    return hourly
 
 
 def _keep_usage(account: AccountData, previous: AccountData) -> None:

@@ -616,3 +616,44 @@ def test_meter_account_is_the_hourly_one(with_mobile, coordinator_module):
 
     with_mobile.data = None
     assert with_mobile.meter_account() is None
+
+
+def _half_hours(coordinator_module, *values_by_start):
+    tz = coordinator_module.TIMEZONE
+    return [
+        coordinator_module.EnergyPoint(start=datetime(2026, 12, 1, h, m, tzinfo=tz), value=v)
+        for (h, m), v in values_by_start
+    ]
+
+
+def test_half_hours_are_summed_into_hours(coordinator_module):
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(
+        coordinator_module, ((10, 0), 0.006), ((10, 30), 0.056), ((11, 0), 0.311), ((11, 30), 0.186)
+    )
+
+    hourly = coordinator_module.hourly_totals(points)
+
+    assert hourly == {
+        datetime(2026, 12, 1, 10, tzinfo=tz): pytest.approx(0.062),
+        datetime(2026, 12, 1, 11, tzinfo=tz): pytest.approx(0.497),
+    }
+
+
+def test_half_full_last_hour_is_held_back(coordinator_module):
+    """23:00 published but not 23:30: importing it now would undercount it for good."""
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(coordinator_module, ((22, 0), 0.2), ((22, 30), 0.3), ((23, 0), 0.4))
+
+    assert list(coordinator_module.hourly_totals(points)) == [datetime(2026, 12, 1, 22, tzinfo=tz)]
+
+
+def test_hourly_points_pass_through(coordinator_module):
+    """Points already hourly (one per hour) are kept as they are."""
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(coordinator_module, ((22, 0), 0.5), ((23, 0), 0.4))
+
+    assert coordinator_module.hourly_totals(points) == {
+        datetime(2026, 12, 1, 22, tzinfo=tz): 0.5,
+        datetime(2026, 12, 1, 23, tzinfo=tz): 0.4,
+    }

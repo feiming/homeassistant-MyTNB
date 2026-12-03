@@ -104,7 +104,9 @@ _RELOGIN_DELAY = 120.0
 # of logging in again: a poll fetching the bill right after the smart meter.
 _SESSION_REUSE_SECONDS = 300
 
-# (metric, granularity). Cost does not support sub-daily granularity.
+# (metric, granularity). Hourly, as Home Assistant's statistics are hourly.
+# The meter records 30-minute intervals (MIN30, which sum exactly to HOUR);
+# nothing finer exists. Cost does not support sub-daily granularity.
 _METRICS: tuple[tuple[str, str | None], ...] = (("usage", "HOUR"), ("cost", None))
 
 

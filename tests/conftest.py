@@ -84,6 +84,7 @@ class FakeTNB:
         self.timeseries: dict[str, list[dict | int]] = {}
         self.login_count = 0
         self.commodity_visits: list[str] = []
+        self.timeseries_queries: list[dict[str, str]] = []
         # myaccount bill flow; "expired" redirects to /Home/SessionExpired
         self.account_dashboard_bodies: list[str] = [ACCOUNT_DASHBOARD_PAGE]
         self.billing_no = BILLING_NO
@@ -134,6 +135,7 @@ class FakeTNB:
 
     async def _timeseries(self, request: web.Request) -> web.Response:
         metric = request.query.get("metric", "")
+        self.timeseries_queries.append(dict(request.query))
         entry = self._pop(self.timeseries[metric])
         if isinstance(entry, int):
             return web.Response(status=entry)

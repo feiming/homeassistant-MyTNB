@@ -8,8 +8,8 @@ them into Home Assistant.
 
 ## Features
 
-- **Smart meter sensors**: latest usage (kWh), latest cost (MYR), month-to-date
-  usage and cost.
+- **Smart meter sensors**: latest usage (kWh, the latest published hour),
+  latest cost (MYR, the latest day), month-to-date usage and cost.
 - **Latest bill**: the most recent bill PDF is downloaded on a schedule you
   choose (monthly, on the 1st by default; see [Options](#options)), read, and
   discarded (nothing is stored). This is optional and can be
@@ -192,6 +192,8 @@ login → SSO handler → smart meter page → smartliving dashboard → commodi
   even when the session is valid.
 - Fresh sessions take a few seconds to propagate on TNB's side, so login-redirect
   responses are retried before the session is considered expired.
+
+[`docs/smartliving-api.md`](docs/smartliving-api.md) walks through each request.
 
 The bill comes from the myaccount dashboard instead: its "View Bill" button
 carries an encrypted account token, which `InitProtectID` exchanges for the

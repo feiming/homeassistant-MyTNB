@@ -124,6 +124,9 @@ async def test_get_data_cold_start_logs_in_and_parses(client, fake_tnb):
     assert data.cost[0].value == 26.42
     # each timeseries request must have been armed by a commodity page visit
     assert fake_tnb.commodity_visits == ["usage", "cost"]
+    # Usage hourly; cost is daily only.
+    granularity = {q["metric"]: q.get("granularity") for q in fake_tnb.timeseries_queries}
+    assert granularity == {"usage": "HOUR", "cost": None}
 
 
 async def test_timeseries_redirect_json_is_retried(client, fake_tnb):
