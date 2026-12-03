@@ -102,6 +102,11 @@ finds it on your account dashboard (the **View Energy Usage** link) and finds
 every electricity account on the login. Existing setups keep working as they
 are; there is nothing to change after upgrading.
 
+If the login has more than one electricity account, setup asks which ones to
+add (all are ticked to start with). You can change this later under
+[Options](#options); unticking an account removes its sensors. With every
+account ticked, an account added to the login later is picked up too.
+
 The account must have a TNB **smart meter**; setup reports "MyTNB lists no smart
 meter for this account" otherwise.
 
@@ -121,6 +126,7 @@ After setup, **Settings → Devices & services → Tenaga Nasional → Configure
 | Fetch latest bill | on | Turn off to stop downloading bills; the bill sensors are removed. |
 | Bill check day of the month | 1 | From this day, checks daily until the new bill (dated up to 7 days before it) is in, then waits for next month. Days past a month's end (e.g. 31) fall on its last day. |
 | Bill check time | 09:00 | Malaysia time. Skipped during TNB's nightly maintenance (23:25–00:35). |
+| Accounts | all | Shown when the login has more than one electricity account. |
 
 The bill is also fetched once when Home Assistant starts. A bill is recognised
 by its bill date, so the same bill isn't fetched again and a late bill is still

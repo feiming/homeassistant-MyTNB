@@ -25,6 +25,7 @@ import logging
 import secrets
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -422,6 +423,13 @@ def build_account(
     return out
 
 
+def account_label(account: dict[str, Any]) -> str:
+    """How an account from GetAccount is shown when picking accounts."""
+    ca = str(account["accNum"])
+    name = account.get("accDesc")
+    return f"{name} ({ca})" if name and name != ca else ca
+
+
 class MyTNBMobileClient:
     """Async client for the myTNB mobile API.
 
@@ -442,6 +450,8 @@ class MyTNBMobileClient:
         self.device_id = device_id or str(uuid.uuid4())
         self._public_key = load_public_key()
         self.user_id: str | None = None
+        # Every CA on the login (CA number -> label), as last listed.
+        self.accounts_on_login: dict[str, str] = {}
         self._email = username
         self._access_token: str | None = None
 
@@ -536,7 +546,9 @@ class MyTNBMobileClient:
             },
             headers={"x-api-key": X_API_KEY},
         )
-        return [a for a in root.get("data") or [] if a.get("accNum")]
+        accounts = [a for a in root.get("data") or [] if a.get("accNum")]
+        self.accounts_on_login = {str(a["accNum"]): account_label(a) for a in accounts}
+        return accounts
 
     async def _get_access_token(self) -> str:
         """JWT for the prepaid service."""
@@ -651,12 +663,22 @@ class MyTNBMobileClient:
             account, usage, due, charges, status, bill_pay, budget, usage_error=usage_error
         )
 
-    async def async_get_all(self) -> dict[str, AccountData]:
-        """Log in and fetch every CA, keyed by CA number."""
+    async def async_list_accounts(self) -> dict[str, str]:
+        """Log in and list the CAs on the login: CA number -> label."""
+        await self.async_login()
+        await self.async_get_accounts()
+        return self.accounts_on_login
+
+    async def async_get_all(
+        self, only: Collection[str] | None = None
+    ) -> dict[str, AccountData]:
+        """Log in and fetch every CA (or only those in `only`), keyed by CA number."""
         await self.async_login()
         accounts = await self.async_get_accounts()
         results: dict[str, AccountData] = {}
         for account in accounts:
+            if only is not None and str(account["accNum"]) not in only:
+                continue
             data = await self.async_get_account(account)
             results[data.ca_number] = data
         return results

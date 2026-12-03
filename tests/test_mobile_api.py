@@ -363,3 +363,28 @@ async def test_prepaid_token_refreshed_when_rejected(mobile, fake_mobile):
     assert account.current_usage_kwh == 120.0
     assert account.days[0].day == date(2026, 12, 1)
     assert fake_mobile.tokens_issued == 2
+
+
+async def test_list_accounts(mobile, fake_mobile):
+    fake_mobile.accounts = [ACCOUNT, {**ACCOUNT, "accNum": "220000000002", "accDesc": ""}]
+
+    assert await mobile.async_list_accounts() == {
+        CA: f"Home ({CA})",
+        "220000000002": "220000000002",
+    }
+    # Listing fetches no account details.
+    assert {m for m, _ in fake_mobile.requests} == {"IsUserAuthV4", "GetAccount"}
+
+
+async def test_get_all_fetches_only_selected_accounts(mobile, fake_mobile):
+    other = "220000000002"
+    fake_mobile.accounts = [ACCOUNT, {**ACCOUNT, "accNum": other, "accDesc": "Shop"}]
+
+    accounts = await mobile.async_get_all({other})
+
+    assert list(accounts) == [other]
+    # Every account on the login is still known (for the options flow).
+    assert mobile.accounts_on_login == {CA: f"Home ({CA})", other: f"Shop ({other})"}
+    usage_cas = {p["contractAccount"] for m, p in fake_mobile.requests
+                 if m == "GetAccountDueAmount"}
+    assert usage_cas == {other}

@@ -38,6 +38,7 @@ from .api import (
     maintenance_window_end,
 )
 from .const import (
+    CONF_ACCOUNTS,
     CONF_BILL_ENABLED,
     CONF_BILL_DAY,
     CONF_BILL_TIME,
@@ -91,6 +92,11 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         self.bill_enabled: bool = options.get(CONF_BILL_ENABLED, DEFAULT_BILL_ENABLED)
         # NumberSelector gives floats.
         self.bill_day = int(options.get(CONF_BILL_DAY, DEFAULT_BILL_DAY))
+        # None tracks every account on the login, including ones added later.
+        selected = options.get(CONF_ACCOUNTS)
+        self.selected_accounts: frozenset[str] | None = (
+            frozenset(selected) if selected is not None else None
+        )
         self.bill_time: time = time.fromisoformat(options.get(CONF_BILL_TIME, DEFAULT_BILL_TIME))
         self.bill: BillData | None = None
         self.bill_fetched_at: datetime | None = None
@@ -166,7 +172,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if self.mobile is None:
             return previous
         try:
-            accounts = await self.mobile.async_get_all()
+            accounts = await self.mobile.async_get_all(self.selected_accounts)
         except MobileAPIError as err:
             _LOGGER.warning(
                 "Could not fetch account details from the myTNB app API, keeping the "

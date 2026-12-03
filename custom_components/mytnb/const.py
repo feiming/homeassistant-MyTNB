@@ -6,6 +6,8 @@ DOMAIN = "mytnb"
 
 CONF_SMARTMETER_URL = "smartmeter_url"
 CONF_DEVICE_ID = "device_id"
+# The CAs (account numbers) to track; absent means every account on the login.
+CONF_ACCOUNTS = "accounts"
 CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
 
 # TNB publishes data roughly two days late, so frequent polling gains

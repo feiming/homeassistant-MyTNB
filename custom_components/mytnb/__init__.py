@@ -13,6 +13,7 @@ from homeassistant.helpers.aiohttp_client import (
     async_get_clientsession,
 )
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.util import dt as dt_util
 
@@ -88,6 +89,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _async_remove_merged_account_device(hass, entry, coordinator)
+    _async_remove_unselected_accounts(hass, entry, coordinator)
     return True
 
 
@@ -106,6 +108,27 @@ def _async_remove_merged_account_device(
     device = registry.async_get_device(identifiers={(DOMAIN, account.ca_number)})
     if device is not None and entry.entry_id in device.config_entries:
         registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+
+
+def _async_remove_unselected_accounts(
+    hass: HomeAssistant, entry: MyTNBConfigEntry, coordinator: MyTNBCoordinator
+) -> None:
+    """Remove the sensors (and device) of accounts no longer selected."""
+    selected = coordinator.selected_accounts
+    if selected is None or coordinator.mobile is None:
+        return
+    unselected = set(coordinator.mobile.accounts_on_login) - selected
+    if not unselected:
+        return
+    entities = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(entities, entry.entry_id):
+        if entity.unique_id.split("_", 1)[0] in unselected:
+            entities.async_remove(entity.entity_id)
+    devices = dr.async_get(hass)
+    for ca in unselected:
+        device = devices.async_get_device(identifiers={(DOMAIN, ca)})
+        if device is not None and entry.entry_id in device.config_entries:
+            devices.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:
