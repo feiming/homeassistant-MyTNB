@@ -1,12 +1,15 @@
 # MyTNB for Home Assistant
 
 Custom integration for [Tenaga Nasional Berhad](https://www.mytnb.com.my/) smart meters.
-It logs into the myTNB portal, reads 30-minute usage and daily cost data from the
-smartliving dashboard, and feeds it into Home Assistant.
+Sign in with your myTNB email and password (no smart meter URL needed). It reads
+30-minute usage and daily cost from the smartliving dashboard, the latest bill,
+and every electricity account on your login from the myTNB app's API, and feeds
+them into Home Assistant.
 
 ## Features
 
-- **Sensors**: latest usage (kWh), latest cost (MYR), month-to-date usage and cost.
+- **Smart meter sensors** (device **MyTNB Smart Meter**): latest usage (kWh),
+  latest cost (MYR), month-to-date usage and cost.
 - **Latest bill**: the most recent bill PDF is downloaded on a schedule you
   choose (monthly, on the 1st by default; see [Options](#options)), read, and
   discarded (nothing is stored). This is optional and can be
@@ -32,16 +35,38 @@ smartliving dashboard, and feeds it into Home Assistant.
   statistics (`mytnb:usage_<meter>` / `mytnb:cost_<meter>`), correctly backdated —
   TNB publishes data roughly two days late, and the statistics are recorded at
   the time the energy was actually used.
-- **Every account on the login** (from the myTNB app's API), as its own device:
-  current cycle usage and cost, projected bill, amount due and due date, latest
-  daily usage and cost, last billed month, usage trend, daily average,
-  effective tariff (sen/kWh), estimated CO₂, recommended budget, consumption
-  spike days and account status. Accounts on a Time of Use (ToU) tariff also
-  get Peak / Off-Peak sensors and statistics
-  (`mytnb:usage_peak_<ca>`, `mytnb:usage_offpeak_<ca>`, and the same for cost).
-  Accounts without the hourly smart meter data get daily
-  `mytnb:usage_<ca>` / `mytnb:cost_<ca>` statistics. The app's API only has
-  daily usage, in whole kWh, so hourly usage still comes from the portal.
+- **Every account on the login** (new in 1.3.0), from the myTNB app's API: each
+  electricity account (CA) gets its own device, named after the account
+  (e.g. **MyTNB Home**), with these sensors:
+
+  | Sensor | Unit | Notes |
+  | --- | --- | --- |
+  | Current cycle usage | kWh | Usage so far this billing period. Attributes: period, rate category. |
+  | Current cycle cost | MYR | Charges so far this billing period. |
+  | Projected bill cost | MYR | TNB's estimate for the whole period. |
+  | Latest daily usage | kWh | The most recent day TNB has published (whole kWh). Attributes: date, last 30 days (for the cards). |
+  | Latest daily cost | MYR | Same day as above. |
+  | Latest daily peak usage | kWh | ToU accounts only. |
+  | Latest daily off-peak usage | kWh | ToU accounts only. |
+  | Amount due | MYR | Negative means credit. Attributes: bill date, due date, current / outstanding charges, rounding, recent bills and payments. |
+  | Bill due date | date | |
+  | Last billed month usage | kWh | Attributes: month, cost, last 6 months (for the cards). |
+  | Usage trend | % | Against the last bill period, as shown in the app. |
+  | Daily average usage | kWh | Average of the recent published days (this cycle's, where TNB marks them). Attributes: mean, median, P90, weekday vs weekend, per-weekday profile. |
+  | Effective tariff rate | sen/kWh | Cost ÷ usage this cycle. |
+  | Peak load share | % | ToU accounts only: share of usage at peak times. |
+  | Estimated CO2 | kg | Usage this cycle × 0.785 kg/kWh (Peninsular grid estimate). |
+  | Recommended energy budget | MYR | TNB's recommendation. |
+  | Consumption spike days | days | Days well above your usual usage. Attributes: which days. |
+  | Account status | | Supply status, e.g. *Available*. |
+
+  These update with each poll. The app's API only has daily usage, so hourly
+  usage still comes from the portal. Accounts on a Time of Use (ToU) tariff
+  also get Peak / Off-Peak statistics (`mytnb:usage_peak_<ca>`,
+  `mytnb:usage_offpeak_<ca>`, and the same for cost). Accounts without the
+  hourly smart meter data get daily `mytnb:usage_<ca>` / `mytnb:cost_<ca>`
+  statistics. An account added to your login later appears after reloading
+  the integration.
 - **Lovelace cards** (optional): see [Cards](#cards).
 - **Reauthentication flow**: if your password changes, Home Assistant prompts for
   the new one instead of failing silently.
@@ -69,10 +94,12 @@ Then add the **Tenaga Nasional** integration via *Settings → Devices & Service
 
 ## Configuration
 
-You only need your myTNB **email** and **password**. The smart meter is found
-automatically (the **View Energy Usage** link on your account dashboard), and
-so is every electricity account on the login. Entries set up with an older
-version keep the smart meter URL they were given.
+You only need your myTNB **email** and **password**.
+
+Since 1.3.0 you no longer need to copy the smart meter URL: the integration
+finds it on your account dashboard (the **View Energy Usage** link) and finds
+every electricity account on the login. Existing setups keep working as they
+are; there is nothing to change after upgrading.
 
 The account must have a TNB **smart meter**; setup reports "MyTNB lists no smart
 meter for this account" otherwise.
