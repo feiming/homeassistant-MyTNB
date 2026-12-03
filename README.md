@@ -8,8 +8,8 @@ them into Home Assistant.
 
 ## Features
 
-- **Smart meter sensors** (device **MyTNB Smart Meter**): latest usage (kWh),
-  latest cost (MYR), month-to-date usage and cost.
+- **Smart meter sensors**: latest usage (kWh), latest cost (MYR), month-to-date
+  usage and cost.
 - **Latest bill**: the most recent bill PDF is downloaded on a schedule you
   choose (monthly, on the 1st by default; see [Options](#options)), read, and
   discarded (nothing is stored). This is optional and can be
@@ -36,8 +36,9 @@ them into Home Assistant.
   TNB publishes data roughly two days late, and the statistics are recorded at
   the time the energy was actually used.
 - **Every account on the login** (new in 1.3.0), from the myTNB app's API: each
-  electricity account (CA) gets its own device, named after the account
-  (e.g. **MyTNB Home**), with these sensors:
+  electricity account (CA) gets a device named after the account
+  (e.g. **MyTNB Home**), with these sensors. The smart meter's own account
+  shares one device with the smart meter and bill sensors above:
 
   | Sensor | Unit | Notes |
   | --- | --- | --- |
