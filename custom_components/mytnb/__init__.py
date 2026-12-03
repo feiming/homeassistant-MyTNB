@@ -12,11 +12,12 @@ from homeassistant.helpers.aiohttp_client import (
     async_create_clientsession,
     async_get_clientsession,
 )
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.util import dt as dt_util
 
 from .api import TIMEZONE, MyTNBClient, MyTNBError
-from .const import CONF_DEVICE_ID, CONF_SMARTMETER_URL
+from .const import CONF_DEVICE_ID, CONF_SMARTMETER_URL, DOMAIN
 from .coordinator import MyTNBCoordinator
 from .mobile_api import MyTNBMobileClient
 
@@ -86,7 +87,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
         )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    _async_remove_merged_account_device(hass, entry, coordinator)
     return True
+
+
+def _async_remove_merged_account_device(
+    hass: HomeAssistant, entry: MyTNBConfigEntry, coordinator: MyTNBCoordinator
+) -> None:
+    """Remove the separate device 1.3.0-beta.1 made for the smart meter's account.
+
+    That account's sensors now belong to the smart meter's device; setting
+    them up has already moved them, which leaves the old device empty.
+    """
+    account = coordinator.meter_account()
+    if account is None:
+        return
+    registry = dr.async_get(hass)
+    device = registry.async_get_device(identifiers={(DOMAIN, account.ca_number)})
+    if device is not None and entry.entry_id in device.config_entries:
+        registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:

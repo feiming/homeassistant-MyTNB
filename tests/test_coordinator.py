@@ -600,3 +600,19 @@ def test_single_smart_account_has_hourly_without_account_number(with_mobile, coo
     second = make_account(coordinator_module, "230000000003")
     accounts[second.ca_number] = second
     assert not with_mobile.has_hourly(smart, accounts)  # ambiguous: import daily
+
+
+def test_meter_account_is_the_hourly_one(with_mobile, coordinator_module):
+    """Its sensors share the smart meter's device; other accounts don't."""
+    meter = make_account(coordinator_module, "210000000001")
+    other = make_account(coordinator_module, "220000000002")
+    with_mobile.data = coordinator_module.SmartMeterData(
+        [], [], accounts={a.ca_number: a for a in (other, meter)}
+    )
+    assert with_mobile.meter_account() is meter
+
+    with_mobile.client.account_number = "990000000009"  # not on this login
+    assert with_mobile.meter_account() is None
+
+    with_mobile.data = None
+    assert with_mobile.meter_account() is None

@@ -193,6 +193,11 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         smart = [a for a in accounts.values() if a.is_smart_meter]
         return smart == [account]
 
+    def meter_account(self) -> AccountData | None:
+        """The account the smart meter (hourly data) belongs to, if known."""
+        accounts: dict[str, AccountData] = self.data.accounts if self.data is not None else {}
+        return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
+
     async def _async_insert_account_statistics(
         self, account: AccountData, accounts: dict[str, AccountData], now: datetime
     ) -> None:
