@@ -2,7 +2,7 @@
 
 Custom integration for [Tenaga Nasional Berhad](https://www.mytnb.com.my/) smart meters.
 Sign in with your myTNB email and password (no smart meter URL needed). It reads
-30-minute usage and daily cost from the smartliving dashboard, the latest bill,
+hourly usage and daily cost from the smartliving dashboard, the latest bill,
 and every electricity account on your login from the myTNB app's API, and feeds
 them into Home Assistant.
 
