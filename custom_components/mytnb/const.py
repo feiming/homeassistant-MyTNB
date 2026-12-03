@@ -16,6 +16,12 @@ DEFAULT_UPDATE_INTERVAL_HOURS = 6
 # this only needs to comfortably cover TNB's ~2-day data publication lag.
 FETCH_WINDOW = timedelta(days=30)
 
+# A login page without the SSO form usually means a wrong password, but TNB
+# also serves form-less error/WAF pages now and then. A reauth stops polling
+# until the user acts, so a running entry only asks for one after this many
+# polls in a row see it; earlier ones fail and retry like any other error.
+CREDENTIALS_FAILURES_BEFORE_REAUTH = 3
+
 CURRENCY_MYR = "MYR"
 
 # Latest-bill fetching. Bills are issued monthly: from a chosen day of the

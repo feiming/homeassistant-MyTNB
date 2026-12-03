@@ -41,6 +41,7 @@ from .const import (
     CONF_BILL_DAY,
     CONF_BILL_TIME,
     CONF_UPDATE_INTERVAL_HOURS,
+    CREDENTIALS_FAILURES_BEFORE_REAUTH,
     CURRENCY_MYR,
     DEFAULT_BILL_ENABLED,
     DEFAULT_BILL_DAY,
@@ -79,6 +80,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         self.bill_time: time = time.fromisoformat(options.get(CONF_BILL_TIME, DEFAULT_BILL_TIME))
         self.bill: BillData | None = None
         self.bill_fetched_at: datetime | None = None
+        self._credentials_failures = 0
 
     async def _async_update_data(self) -> SmartMeterData:
         """Fetch data and import it into long-term statistics."""
@@ -98,7 +100,20 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         try:
             data = await self.client.async_get_data(now - FETCH_WINDOW, now + timedelta(days=1))
         except MyTNBCredentialsError as err:
-            raise ConfigEntryAuthFailed(f"Authentication with MyTNB failed: {err}") from err
+            # ConfigEntryAuthFailed stops polling for good until the user
+            # reauthenticates, so don't let one odd login page do that.
+            # Logged every time: HA only logs the first of a run of failures.
+            self._credentials_failures += 1
+            if self._credentials_failures >= CREDENTIALS_FAILURES_BEFORE_REAUTH:
+                raise ConfigEntryAuthFailed(f"Authentication with MyTNB failed: {err}") from err
+            _LOGGER.warning(
+                "MyTNB login was rejected (%d of %d before asking to reauthenticate), "
+                "will retry: %s",
+                self._credentials_failures,
+                CREDENTIALS_FAILURES_BEFORE_REAUTH,
+                err,
+            )
+            raise UpdateFailed(f"MyTNB login rejected, will retry: {err}") from err
         except MyTNBAuthError as err:
             # TNB rejects sessions for a while around midnight each night, so
             # even a freshly logged-in session keeps being redirected to the
@@ -109,6 +124,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
             raise UpdateFailed(f"No smart meter found on this MyTNB account: {err}") from err
         except MyTNBConnectionError as err:
             raise UpdateFailed(f"Could not fetch data from MyTNB: {err}") from err
+        self._credentials_failures = 0
 
         await self._async_insert_statistics("usage", data.usage, UnitOfEnergy.KILO_WATT_HOUR)
         await self._async_insert_statistics("cost", data.cost, CURRENCY_MYR)

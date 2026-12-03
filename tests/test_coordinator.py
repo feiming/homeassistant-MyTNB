@@ -218,14 +218,46 @@ async def test_session_rejection_outside_window_retries_without_reauth(
         await coordinator._async_update_data()
 
 
-async def test_bad_credentials_still_trigger_reauth(coordinator, coordinator_module, set_now):
+async def test_bad_credentials_trigger_reauth_after_repeated_polls(
+    coordinator, coordinator_module, set_now
+):
+    """Polling only stops for a reauth once several polls in a row are rejected."""
     set_now(2026, 11, 16, 14, 0)
     coordinator.client.async_get_data.side_effect = coordinator_module.MyTNBCredentialsError(
         "bad password"
     )
 
+    for _ in range(coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
     with pytest.raises(_FakeConfigEntryAuthFailed):
         await coordinator._async_update_data()
+
+
+async def test_one_off_login_rejection_keeps_polling(
+    coordinator, coordinator_module, fresh_data, set_now
+):
+    """A stray form-less login page must not end polling (it used to, silently).
+
+    After a success the count starts over, so scattered rejections never add
+    up to a reauth.
+    """
+    set_now(2026, 11, 16, 14, 0)
+    reject = coordinator_module.MyTNBCredentialsError("no SSO form fields")
+    coordinator.client.async_get_data.side_effect = [
+        coordinator_module.MyTNBConnectionError("timeout"),
+        reject,
+        fresh_data,
+        *[reject] * (coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1),
+    ]
+
+    for _ in range(2):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
+    assert await coordinator._async_update_data() is fresh_data
+    for _ in range(coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
 
 
 def make_coordinator(coordinator_module, fresh_data, bill, **options):
