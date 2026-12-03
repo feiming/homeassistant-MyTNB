@@ -8,13 +8,17 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.aiohttp_client import (
+    async_create_clientsession,
+    async_get_clientsession,
+)
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.util import dt as dt_util
 
 from .api import TIMEZONE, MyTNBClient, MyTNBError
-from .const import CONF_SMARTMETER_URL
+from .const import CONF_DEVICE_ID, CONF_SMARTMETER_URL
 from .coordinator import MyTNBCoordinator
+from .mobile_api import MyTNBMobileClient
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 
@@ -32,14 +36,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
             session,
             entry.data[CONF_USERNAME],
             entry.data[CONF_PASSWORD],
-            entry.data[CONF_SMARTMETER_URL],
+            entry.data.get(CONF_SMARTMETER_URL),
         )
     except MyTNBError as err:
         # A malformed smartmeter URL cannot heal on retry.
         raise ConfigEntryError(str(err)) from err
 
-    coordinator = MyTNBCoordinator(hass, entry, client)
+    # The mobile API identifies the "phone" by a device id; keep it stable
+    # so TNB sees one device rather than a new one on every restart.
+    # Cookie-less, so the shared session will do.
+    mobile = MyTNBMobileClient(
+        async_get_clientsession(hass),
+        entry.data[CONF_USERNAME],
+        entry.data[CONF_PASSWORD],
+        entry.data.get(CONF_DEVICE_ID),
+    )
+    if CONF_DEVICE_ID not in entry.data:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_DEVICE_ID: mobile.device_id}
+        )
+
+    coordinator = MyTNBCoordinator(hass, entry, client, mobile)
     await coordinator.async_config_entry_first_refresh()
+
+    # Entries set up without a smartmeter URL had it found at login; save it
+    # so later logins skip the lookup.
+    if client.smartmeter_url and not entry.data.get(CONF_SMARTMETER_URL):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_SMARTMETER_URL: client.smartmeter_url}
+        )
 
     entry.runtime_data = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

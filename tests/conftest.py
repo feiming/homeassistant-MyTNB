@@ -18,11 +18,24 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-_API_PATH = Path(__file__).resolve().parents[1] / "custom_components" / "mytnb" / "api.py"
-_spec = importlib.util.spec_from_file_location("mytnb_api", _API_PATH)
-api = importlib.util.module_from_spec(_spec)
-sys.modules["mytnb_api"] = api
-_spec.loader.exec_module(api)
+_COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "mytnb"
+
+
+def _load(module: str):
+    spec = importlib.util.spec_from_file_location(f"mytnb_{module}", _COMPONENT / f"{module}.py")
+    loaded = importlib.util.module_from_spec(spec)
+    sys.modules[f"mytnb_{module}"] = loaded
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+api = _load("api")
+mobile_api = _load("mobile_api")
+analytics = _load("analytics")
+
+# The real delays, before fast_retries zeroes them for each test.
+REAL_RELOGIN_DELAY = api._RELOGIN_DELAY
+REAL_REDIRECT_BACKOFF_BASE = api._REDIRECT_BACKOFF_BASE
 
 SDPUDCID = "40000000000020022594"
 LOGIN_PAGE = '<input name="wa" value="wsignin1.0" /><input name="wresult" value="token" />'

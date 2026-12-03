@@ -75,12 +75,12 @@ def coordinator_module(monkeypatch):
     package = types.ModuleType(_PACKAGE)
     package.__path__ = [str(_COMPONENT_DIR)]
     monkeypatch.setitem(sys.modules, _PACKAGE, package)
-    for submodule in ("api", "const", "coordinator"):
+    for submodule in ("analytics", "api", "const", "coordinator", "mobile_api"):
         monkeypatch.delitem(sys.modules, f"{_PACKAGE}.{submodule}", raising=False)
 
     module = importlib.import_module(f"{_PACKAGE}.coordinator")
     yield module
-    for submodule in ("api", "const", "coordinator"):
+    for submodule in ("analytics", "api", "const", "coordinator", "mobile_api"):
         sys.modules.pop(f"{_PACKAGE}.{submodule}", None)
 
 
@@ -480,3 +480,123 @@ async def test_no_smart_meter_is_a_clear_update_failure(
 
     with pytest.raises(_FakeUpdateFailed, match="No smart meter found"):
         await coordinator._async_update_data()
+
+
+# --- accounts from the mobile API -------------------------------------------
+
+
+def make_account(coordinator_module, ca="210000000001", *, smart=True, tou=False, days=None, **kw):
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    if days is None:
+        split = {"peak_kwh": 4.0, "peak_rm": 1.5, "offpeak_kwh": 8.0, "offpeak_rm": 2.0} if tou else {}
+        days = [
+            mobile_api.DailyUsage(day=date(2026, 11, d), kwh=12.0, rm=3.5, **split)
+            for d in (14, 15, 16)
+        ]
+    return mobile_api.AccountData(
+        ca_number=ca, name="Home", is_smart_meter=smart, is_prepaid=False, days=days, **kw
+    )
+
+
+@pytest.fixture
+def with_mobile(coordinator, coordinator_module):
+    """The coordinator with a mobile client and a smartliving meter on CA ...01."""
+    coordinator.client.account_number = "210000000001"
+    coordinator.mobile = SimpleNamespace(async_get_all=AsyncMock(return_value={}))
+    return coordinator
+
+
+async def test_accounts_attached_to_data(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    account = make_account(coordinator_module)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+
+    data = await with_mobile._async_update_data()
+
+    assert data.accounts == {account.ca_number: account}
+    assert account.analytics["mean_kwh"] == 12.0
+
+
+async def test_mobile_failure_keeps_previous_accounts(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    account = make_account(coordinator_module)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+    with_mobile.data = await with_mobile._async_update_data()
+
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    with_mobile.mobile.async_get_all.side_effect = mobile_api.MobileConnectionError("down")
+    with_mobile.client.async_get_data.return_value = coordinator_module.SmartMeterData([], [])
+    data = await with_mobile._async_update_data()
+
+    assert data.accounts == {account.ca_number: account}
+
+
+async def test_failed_usage_keeps_previous_usage(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    good = make_account(coordinator_module, current_usage_kwh=500.0)
+    with_mobile.mobile.async_get_all.return_value = {good.ca_number: good}
+    with_mobile.data = await with_mobile._async_update_data()
+
+    failed = make_account(coordinator_module, days=[], usage_error="MDMS down", amount_due_rm=12.0)
+    with_mobile.mobile.async_get_all.return_value = {failed.ca_number: failed}
+    with_mobile.client.async_get_data.return_value = coordinator_module.SmartMeterData([], [])
+    data = await with_mobile._async_update_data()
+
+    account = data.accounts[failed.ca_number]
+    assert account.days == good.days
+    assert account.current_usage_kwh == 500.0
+    assert account.amount_due_rm == 12.0  # the billing details are still fresh
+
+
+def _imported(coordinator) -> dict[str, list]:
+    """statistic_id -> points, for every _async_insert_statistics call."""
+    return {
+        call.args[0]: call.args[2] for call in coordinator._async_insert_statistics.await_args_list
+    }
+
+
+async def test_daily_statistics_only_where_hourly_is_missing(with_mobile, coordinator_module, set_now):
+    """The smartliving meter's account has hourly series; others get daily ones."""
+    now = set_now(2026, 11, 16, 14, 0)
+    meter = make_account(coordinator_module, "210000000001")
+    other = make_account(coordinator_module, "220000000002")
+    accounts = {a.ca_number: a for a in (meter, other)}
+
+    for account in accounts.values():
+        await with_mobile._async_insert_account_statistics(account, accounts, now)
+
+    imported = _imported(with_mobile)
+    assert set(imported) == {"mytnb:usage_220000000002", "mytnb:cost_220000000002"}
+    # 16 November is today: incomplete, so left out.
+    assert [p.start.day for p in imported["mytnb:usage_220000000002"]] == [14, 15]
+    assert imported["mytnb:usage_220000000002"][0].start.tzinfo is coordinator_module.TIMEZONE
+
+
+async def test_tou_accounts_get_peak_and_offpeak_statistics(with_mobile, coordinator_module, set_now):
+    now = set_now(2026, 11, 16, 14, 0)
+    meter = make_account(coordinator_module, "210000000001", tou=True)
+
+    await with_mobile._async_insert_account_statistics(meter, {meter.ca_number: meter}, now)
+
+    imported = _imported(with_mobile)
+    assert set(imported) == {
+        "mytnb:usage_peak_210000000001",
+        "mytnb:usage_offpeak_210000000001",
+        "mytnb:cost_peak_210000000001",
+        "mytnb:cost_offpeak_210000000001",
+    }
+    assert [p.value for p in imported["mytnb:usage_peak_210000000001"]] == [4.0, 4.0]
+
+
+def test_single_smart_account_has_hourly_without_account_number(with_mobile, coordinator_module):
+    with_mobile.client.account_number = None
+    smart = make_account(coordinator_module, "210000000001")
+    plain = make_account(coordinator_module, "220000000002", smart=False)
+    accounts = {a.ca_number: a for a in (smart, plain)}
+
+    assert with_mobile.has_hourly(smart, accounts)
+    assert not with_mobile.has_hourly(plain, accounts)
+
+    second = make_account(coordinator_module, "230000000003")
+    accounts[second.ca_number] = second
+    assert not with_mobile.has_hourly(smart, accounts)  # ambiguous: import daily

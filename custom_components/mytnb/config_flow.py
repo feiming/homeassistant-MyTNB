@@ -51,7 +51,6 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_USERNAME): str,
         vol.Required(CONF_PASSWORD): str,
-        vol.Required(CONF_SMARTMETER_URL): str,
     }
 )
 
@@ -68,8 +67,14 @@ class MyTNBConfigFlow(ConfigFlow, domain=DOMAIN):
         """Get the options flow for this handler."""
         return MyTNBOptionsFlow()
 
-    async def _async_validate(self, data: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
-        """Try the full login flow; returns (sdpudcid, errors)."""
+    async def _async_validate(
+        self, data: dict[str, Any]
+    ) -> tuple[MyTNBClient | None, dict[str, str]]:
+        """Try the full login flow; returns (logged-in client, errors).
+
+        Without a smartmeter URL in `data`, login finds it on the account
+        dashboard (client.smartmeter_url).
+        """
         # detach() (not close()) releases the session without closing the
         # shared HA connector it borrows; HA also detaches it at shutdown.
         session = async_create_clientsession(self.hass)
@@ -78,14 +83,14 @@ class MyTNBConfigFlow(ConfigFlow, domain=DOMAIN):
                 session,
                 data[CONF_USERNAME],
                 data[CONF_PASSWORD],
-                data[CONF_SMARTMETER_URL],
+                data.get(CONF_SMARTMETER_URL),
             )
         except MyTNBError:
             session.detach()
-            return None, {CONF_SMARTMETER_URL: "invalid_url"}
+            return None, {"base": "invalid_url"}
 
         try:
-            sdpudcid = await client.async_authenticate()
+            await client.async_authenticate()
         except MyTNBCredentialsError:
             return None, {"base": "invalid_auth"}
         except MyTNBNoSmartMeterError:
@@ -99,7 +104,7 @@ class MyTNBConfigFlow(ConfigFlow, domain=DOMAIN):
             return None, {"base": "unknown"}
         finally:
             session.detach()
-        return sdpudcid, {}
+        return client, {}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -107,12 +112,14 @@ class MyTNBConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial step."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            sdpudcid, errors = await self._async_validate(user_input)
-            if not errors:
-                await self.async_set_unique_id(sdpudcid)
+            user_input = {**user_input, CONF_USERNAME: user_input[CONF_USERNAME].strip()}
+            client, errors = await self._async_validate(user_input)
+            if client is not None:
+                await self.async_set_unique_id(client.sdpudcid)
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=f"MyTNB ({user_input[CONF_USERNAME]})", data=user_input
+                    title=f"MyTNB ({user_input[CONF_USERNAME]})",
+                    data={**user_input, CONF_SMARTMETER_URL: client.smartmeter_url},
                 )
 
         return self.async_show_form(

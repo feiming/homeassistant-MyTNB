@@ -485,3 +485,64 @@ async def test_get_bill_empty_billing_no_raises(client, fake_tnb):
     with pytest.raises(api.MyTNBConnectionError):
         await client.async_get_bill()
     assert fake_tnb.pdf_query_strings == []
+
+
+SMARTMETER_LINK_PAGE = (
+    '<h6><a target="_blank" '
+    'href="/AccountManagement/SmartMeter/Index/TRIL?caNo=EnCrYpTeD%2Btoken">'
+    "View Energy Usage</a></h6>"
+)
+
+
+@pytest.fixture
+def discovering_client(client, session):
+    """A client given no smartmeter URL (endpoints already point at the fake)."""
+    return api.MyTNBClient(session, "user@example.com", "secret")
+
+
+async def test_smartmeter_url_found_on_account_dashboard(discovering_client, fake_tnb):
+    fake_tnb.account_dashboard_bodies = [SMARTMETER_LINK_PAGE]
+
+    assert await discovering_client.async_authenticate() == SDPUDCID
+    assert discovering_client.smartmeter_url == (
+        "https://myaccount.mytnb.com.my/AccountManagement/SmartMeter/Index/TRIL"
+        "?caNo=EnCrYpTeD%2Btoken"
+    )
+
+    # Found once: later logins go straight to the smartmeter page.
+    fake_tnb.account_dashboard_bodies = ["<html>no link</html>"]
+    await discovering_client.async_authenticate()
+
+
+async def test_no_smartmeter_link_means_no_smart_meter(discovering_client, fake_tnb):
+    fake_tnb.account_dashboard_bodies = ["<html>account without a smart meter</html>"]
+    with pytest.raises(api.MyTNBNoSmartMeterError):
+        await discovering_client.async_authenticate()
+
+
+async def test_meter_account_number_read_from_dashboard(client, fake_tnb):
+    fake_tnb.dashboard_bodies = [
+        DASHBOARD_PAGE
+        + '<script>{"billcyclesurn":"/billcycle?x=1&accountnumber=210000000001"}</script>'
+    ]
+    await client.async_authenticate()
+    assert client.account_number == "210000000001"
+
+
+async def test_meter_account_number_unknown_without_it(client):
+    await client.async_authenticate()
+    assert client.account_number is None
+
+
+def test_worst_case_waits_fit_home_assistant_setup_timeout():
+    """A first refresh still running after 300 s is cancelled and not retried.
+
+    Worst case: usage is rejected through every backoff, the relogin wait,
+    then every backoff again. That leaves well over 100 s for the requests
+    themselves, the bill and the mobile API.
+    """
+    from conftest import REAL_REDIRECT_BACKOFF_BASE, REAL_RELOGIN_DELAY
+
+    backoffs = sum(REAL_REDIRECT_BACKOFF_BASE * 2**a for a in range(api._REDIRECT_RETRIES - 1))
+    assert backoffs == 30  # 2 + 4 + 8 + 16
+    assert REAL_RELOGIN_DELAY + 2 * backoffs <= 190

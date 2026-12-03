@@ -32,6 +32,17 @@ smartliving dashboard, and feeds it into Home Assistant.
   statistics (`mytnb:usage_<meter>` / `mytnb:cost_<meter>`), correctly backdated —
   TNB publishes data roughly two days late, and the statistics are recorded at
   the time the energy was actually used.
+- **Every account on the login** (from the myTNB app's API), as its own device:
+  current cycle usage and cost, projected bill, amount due and due date, latest
+  daily usage and cost, last billed month, usage trend, daily average,
+  effective tariff (sen/kWh), estimated CO₂, recommended budget, consumption
+  spike days and account status. Accounts on a Time of Use (ToU) tariff also
+  get Peak / Off-Peak sensors and statistics
+  (`mytnb:usage_peak_<ca>`, `mytnb:usage_offpeak_<ca>`, and the same for cost).
+  Accounts without the hourly smart meter data get daily
+  `mytnb:usage_<ca>` / `mytnb:cost_<ca>` statistics. The app's API only has
+  daily usage, in whole kWh, so hourly usage still comes from the portal.
+- **Lovelace cards** (optional): see [Cards](#cards).
 - **Reauthentication flow**: if your password changes, Home Assistant prompts for
   the new one instead of failing silently.
 
@@ -58,15 +69,10 @@ Then add the **Tenaga Nasional** integration via *Settings → Devices & Service
 
 ## Configuration
 
-You will need:
-
-- Your myTNB **email** and **password**.
-- The **smart meter URL**: log into <https://myaccount.mytnb.com.my>, go to your
-  account list, and look for **View Energy Usage** on the account with **Account
-  Type: Smart Meter**. Copy the full URL — it contains
-  `/AccountManagement/SmartMeter/Index/TRIL?caNo=...`.
-
-  <img src="docs/images/account-details-smart-meter.png" width="350" alt="myTNB account card with the View Energy Usage link highlighted">
+You only need your myTNB **email** and **password**. The smart meter is found
+automatically (the **View Energy Usage** link on your account dashboard), and
+so is every electricity account on the login. Entries set up with an older
+version keep the smart meter URL they were given.
 
 The account must have a TNB **smart meter**; setup reports "MyTNB lists no smart
 meter for this account" otherwise.
@@ -124,6 +130,23 @@ Once configured, hourly usage shows up alongside your other energy sources:
 <img src="docs/images/energy-dashboard-electricity.png" width="800" alt="Energy dashboard Electricity tab showing MyTNB usage bars">
 <img src="docs/images/energy-dashboard-summary.png" width="800" alt="Energy dashboard Summary tab showing grid and solar totals">
 
+## Cards
+
+Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
+(adapted from [sumanwhite666/homeassistant-MyTNB](https://github.com/sumanwhite666/homeassistant-MyTNB)):
+
+- `custom:mytnb-energy-card`: overview with daily and monthly charts, spikes,
+  statistics and recent bills.
+- `custom:mytnb-tou-daily-card`: daily Peak vs Off-Peak usage (ToU accounts).
+- `custom:mytnb-tou-vs-general-card`: the last months' cost on ToU vs the
+  General tariff.
+
+Copy the files to `/config/www/`, add each as a **JavaScript module** resource
+(`/local/mytnb-energy-card.js`, …) in *Settings → Dashboards → ⋮ → Resources*,
+then see [`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
+`entity_prefix` is the account device's sensor prefix, e.g.
+`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`.
+
 ## How it works (and why it looks odd)
 
 The TNB portal has no public API, so the integration replays the browser flow:
@@ -141,6 +164,11 @@ carries an encrypted account token, which `InitProtectID` exchanges for the
 `billingNo` that `PrintPDF2` serves the PDF for. A failed bill download only
 logs a warning and keeps the previous bill's values; smart meter data is
 unaffected.
+
+The account details come from the myTNB app's API, which takes requests
+encrypted the way the app does (AES-256, with the key wrapped by the RSA public
+key built into the app). It only supplements the portal: if it fails, the
+previous account details are kept and the smart meter data is unaffected.
 
 ## Development
 

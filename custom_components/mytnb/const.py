@@ -5,6 +5,7 @@ from datetime import timedelta
 DOMAIN = "mytnb"
 
 CONF_SMARTMETER_URL = "smartmeter_url"
+CONF_DEVICE_ID = "device_id"
 CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
 
 # TNB publishes data roughly two days late, so frequent polling gains
