@@ -5,11 +5,18 @@
         "title": "Connect to MyTNB",
         "data": {
           "username": "Email",
-          "password": "Password",
-          "smartmeter_url": "Smart meter URL"
+          "password": "Password"
+        },
+        "description": "Sign in with your myTNB email and password. Your smart meter and every electricity account on the login are found automatically."
+      },
+      "accounts": {
+        "title": "Choose accounts",
+        "description": "This login has several electricity accounts. Tick the ones to add to Home Assistant.",
+        "data": {
+          "accounts": "Accounts"
         },
         "data_description": {
-          "smartmeter_url": "The full URL of your smart meter page (contains /AccountManagement/SmartMeter/Index/TRIL?caNo=...)."
+          "accounts": "With every account ticked, an account added to the login later is added too."
         }
       },
       "reauth_confirm": {
@@ -23,8 +30,9 @@
     "error": {
       "cannot_connect": "Failed to connect to MyTNB",
       "invalid_auth": "Invalid email or password",
-      "invalid_url": "The smart meter URL does not contain a SmartMeter/Index/TRIL path",
-      "no_smart_meter": "Logged in, but MyTNB lists no smart meter for this account. This integration only works with TNB smart meters.",
+      "no_accounts": "Choose at least one account",
+      "invalid_url": "The saved smart meter URL is not valid. Remove and re-add the integration.",
+      "no_smart_meter": "Logged in, but MyTNB lists no smart meter for this account. This integration needs a TNB smart meter.",
       "unknown": "Unexpected error"
     },
     "abort": {
@@ -40,15 +48,20 @@
           "update_interval_hours": "Polling interval (hours)",
           "bill_enabled": "Fetch latest bill",
           "bill_day": "Bill check day of the month",
-          "bill_time": "Bill check time"
+          "bill_time": "Bill check time",
+          "accounts": "Accounts"
         },
         "data_description": {
           "update_interval_hours": "TNB publishes data roughly two days late, so polling more than a few times a day gains nothing.",
           "bill_enabled": "Download the latest bill PDF to read the NEM balance, account summary and meter readings. Nothing is stored; turning this off removes the bill sensors.",
           "bill_day": "From this day, the bill is checked daily until the new one is in (one dated up to 7 days before this day counts), then not again until next month. Days past the end of a month (e.g. 31) fall on its last day.",
+          "accounts": "The electricity accounts to track. Unticking one removes its sensors. With every account ticked, an account added to the login later is added too.",
           "bill_time": "Time (Malaysia time) to check on that day. Checks are skipped during TNB's nightly maintenance (23:25 to 00:35) and retried afterwards."
         }
       }
+    },
+    "error": {
+      "no_accounts": "Choose at least one account"
     }
   },
   "entity": {
@@ -68,7 +81,25 @@
       "meter_export_reading": { "name": "Meter export reading" },
       "billed_import": { "name": "Billed import" },
       "billed_export": { "name": "Billed export" },
-      "maximum_demand": { "name": "Maximum demand" }
+      "maximum_demand": { "name": "Maximum demand" },
+      "account_usage_current_cycle": { "name": "Current cycle usage" },
+      "account_cost_current_cycle": { "name": "Current cycle cost" },
+      "account_cost_projected": { "name": "Projected bill cost" },
+      "account_usage_latest": { "name": "Latest daily usage" },
+      "account_usage_latest_peak": { "name": "Latest daily peak usage" },
+      "account_usage_latest_offpeak": { "name": "Latest daily off-peak usage" },
+      "account_cost_latest": { "name": "Latest daily cost" },
+      "account_amount_due": { "name": "Amount due" },
+      "account_bill_due_date": { "name": "Bill due date" },
+      "account_usage_trend": { "name": "Usage trend" },
+      "account_usage_monthly": { "name": "Last billed month usage" },
+      "account_daily_average": { "name": "Daily average usage" },
+      "account_effective_rate": { "name": "Effective tariff rate" },
+      "account_peak_share": { "name": "Peak load share" },
+      "account_co2": { "name": "Estimated CO2" },
+      "account_recommended_budget": { "name": "Recommended energy budget" },
+      "account_spike_days": { "name": "Consumption spike days" },
+      "account_status": { "name": "Account status" }
     }
   }
 }

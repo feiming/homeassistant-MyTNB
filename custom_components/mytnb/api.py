@@ -27,7 +27,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from typing import Any
@@ -73,6 +73,8 @@ _BILL_TOKEN_RE = re.compile(r"PrintPDF\(\s*'([0-9A-Fa-f]+)'\s*\)")
 # is still propagating don't carry it, so a dashboard that has this but no
 # sdpudcid means the account has no smart meter.
 _ACCOUNT_MARKER_RE = re.compile(r'"billcyclesurn":"/billcycle\?[^"]*accountnumber=')
+# The smartliving dashboard names the meter's 12-digit Contract Account (CA).
+_ACCOUNT_NUMBER_RE = re.compile(r"accountnumber=(\d{12})\b")
 _POINT_DATETIME_FORMAT = "%Y-%m-%d %H:%M"
 _REQUEST_DATE_FORMAT = "%Y-%m-%d+00:00"
 
@@ -91,13 +93,20 @@ _REDIRECT_BACKOFF_BASE = 2.0
 # After the retries above, wait this long before logging in again and
 # retrying just the rejected metrics: TNB's bad stretches can last minutes,
 # outlasting the retries (issue #6). The poll stays in progress meanwhile.
-_RELOGIN_DELAY = 600.0
+# The whole poll must finish within Home Assistant's 300 s setup timeout,
+# or the first refresh is cancelled and the entry is not retried. A poll
+# spends up to ~110 s besides this wait (retries before and after it, the
+# bill and the mobile API), so the wait is kept to 120 s; a stretch that
+# outlasts it is picked up by the next poll.
+_RELOGIN_DELAY = 120.0
 
 # A session this recent (seconds since login) is reused for the bill instead
 # of logging in again: a poll fetching the bill right after the smart meter.
 _SESSION_REUSE_SECONDS = 300
 
-# (metric, granularity). Cost does not support sub-daily granularity.
+# (metric, granularity). Hourly, as Home Assistant's statistics are hourly.
+# The meter records 30-minute intervals (MIN30, which sum exactly to HOUR);
+# nothing finer exists. Cost does not support sub-daily granularity.
 _METRICS: tuple[tuple[str, str | None], ...] = (("usage", "HOUR"), ("cost", None))
 
 
@@ -189,6 +198,8 @@ class SmartMeterData:
     usage: list[EnergyPoint]
     cost: list[EnergyPoint]
     bill: BillData | None = None
+    # mobile_api.AccountData by CA number, filled in by the coordinator.
+    accounts: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,18 +386,31 @@ class MyTNBClient:
         session: aiohttp.ClientSession,
         username: str,
         password: str,
-        smartmeter_url: str,
+        smartmeter_url: str | None = None,
     ) -> None:
-        """Initialize the client. Raises MyTNBError on a malformed URL."""
+        """Initialize the client. Raises MyTNBError on a malformed URL.
+
+        Without a smartmeter URL, the first login finds it on the account
+        dashboard (its "View Energy Usage" link); see smartmeter_url.
+        """
         self._session = session
         self._username = username
         self._password = password
-        self._smartmeter_path = extract_smartmeter_path(smartmeter_url)
+        self._smartmeter_path = extract_smartmeter_path(smartmeter_url) if smartmeter_url else None
         self._auth_lock = asyncio.Lock()
         self.sdpudcid: str | None = None
+        # The meter's CA number, when smartliving names it.
+        self.account_number: str | None = None
         # For diagnostics only: which login this is and when it happened.
         self._login_count = 0
         self._login_at: float | None = None
+
+    @property
+    def smartmeter_url(self) -> str | None:
+        """The smartmeter page in use: given, or found at login."""
+        if self._smartmeter_path is None:
+            return None
+        return f"https://myaccount.mytnb.com.my{self._smartmeter_path}"
 
     def _session_state(self) -> str:
         """Login number, session age and cookie names held, for diagnostics."""
@@ -571,6 +595,9 @@ class MyTNBClient:
                 if response.status != 200:
                     raise MyTNBAuthError(f"SSO handler rejected login with status {response.status}")
 
+            if self._smartmeter_path is None:
+                self._smartmeter_path = await self._discover_smartmeter_path()
+
             async with self._session.get(f"{_ACCOUNT_BASE}{self._smartmeter_path}") as response:
                 _LOGGER.debug(
                     "Login #%d: smartmeter page: %s",
@@ -595,6 +622,29 @@ class MyTNBClient:
         _LOGGER.debug(
             "Login flow completed; sdpudcid=%s; %s", self.sdpudcid, self._session_state()
         )
+
+    async def _discover_smartmeter_path(self) -> str:
+        """Find the smartmeter page link on the account dashboard.
+
+        Its caNo is an encrypted token, not the CA number, so it can't be
+        built from what the mobile API returns; the dashboard links to it.
+        """
+        async with self._session.get(f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}") as response:
+            if response.status in (401, 403) or "SessionExpired" in response.url.path:
+                raise MyTNBAuthError(
+                    f"Account dashboard rejected (status {response.status}, {response.url.path})"
+                )
+            response.raise_for_status()
+            html = await response.text()
+        paths = list(dict.fromkeys(_SMARTMETER_PATH_RE.findall(html)))
+        if not paths:
+            raise MyTNBNoSmartMeterError(
+                "Logged in, but the account dashboard links to no smart meter"
+            )
+        if len(paths) > 1:
+            _LOGGER.debug("%d smart meters on the account dashboard; using the first", len(paths))
+        # The link is HTML: undo the &amp; escaping of its query string.
+        return paths[0].replace("&amp;", "&")
 
     async def _fetch_sdpudcid(self) -> str:
         """Load the smartliving dashboard and extract the meter id."""
@@ -630,6 +680,8 @@ class MyTNBClient:
                 raise MyTNBConnectionError(f"Dashboard request failed: {_safe_error(err)}") from err
 
             if match := _SDPUDCID_RE.search(text):
+                if number := _ACCOUNT_NUMBER_RE.search(text):
+                    self.account_number = number.group(1)
                 return match.group(1)
 
             account_page = bool(_ACCOUNT_MARKER_RE.search(text))

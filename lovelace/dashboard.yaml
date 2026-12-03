@@ -1,0 +1,48 @@
+# Example Home Assistant Lovelace Dashboard for myTNB Energy Analytics
+# 1. Copy lovelace/mytnb-energy-card.js to /config/www/mytnb-energy-card.js
+# 2. Add Resource in Settings -> Dashboards -> Resources:
+#      URL: /local/mytnb-energy-card.js   Type: JavaScript Module
+# 3. Replace the entity_prefix values below with your actual entity prefix
+#    (check Settings -> Devices & Services -> Tenaga Nasional -> Entities).
+
+title: Energy & myTNB Analytics
+views:
+  - title: myTNB Overview
+    path: mytnb-overview
+    icon: mdi:flash
+    cards:
+      - type: custom:mytnb-energy-card
+        entity_prefix: sensor.mytnb_home
+        title: Home (CA 210000000001)
+        days: 21
+
+      - type: custom:mytnb-tou-daily-card
+        entity_prefix: sensor.mytnb_home
+        title: ToU Peak vs Non-Peak Daily Usage (CA 210000000001)
+        days: 21
+        mode: grouped
+        metric: kwh
+
+      - type: custom:mytnb-tou-vs-general-card
+        entity_prefix: sensor.mytnb_home
+        title: Monthly ToU vs General Tariff (CA 210000000001)
+        months: 6
+        current_tariff: auto
+
+      - type: custom:mytnb-energy-card
+        entity_prefix: sensor.mytnb_account2
+        title: Account 2 (CA 220000000002)
+        days: 21
+
+      - type: energy-distribution
+        title: Grid Distribution
+
+      - type: entities
+        title: myTNB Billing & Diagnostics
+        entities:
+          - entity: sensor.mytnb_home_amount_due
+          - entity: sensor.mytnb_home_bill_due_date
+          - entity: sensor.mytnb_home_projected_bill_cost
+          - entity: sensor.mytnb_home_recommended_energy_budget
+          - entity: sensor.mytnb_home_consumption_spike_days
+          - entity: sensor.mytnb_home_account_status

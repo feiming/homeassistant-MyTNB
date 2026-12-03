@@ -75,12 +75,12 @@ def coordinator_module(monkeypatch):
     package = types.ModuleType(_PACKAGE)
     package.__path__ = [str(_COMPONENT_DIR)]
     monkeypatch.setitem(sys.modules, _PACKAGE, package)
-    for submodule in ("api", "const", "coordinator"):
+    for submodule in ("analytics", "api", "const", "coordinator", "mobile_api"):
         monkeypatch.delitem(sys.modules, f"{_PACKAGE}.{submodule}", raising=False)
 
     module = importlib.import_module(f"{_PACKAGE}.coordinator")
     yield module
-    for submodule in ("api", "const", "coordinator"):
+    for submodule in ("analytics", "api", "const", "coordinator", "mobile_api"):
         sys.modules.pop(f"{_PACKAGE}.{submodule}", None)
 
 
@@ -218,14 +218,46 @@ async def test_session_rejection_outside_window_retries_without_reauth(
         await coordinator._async_update_data()
 
 
-async def test_bad_credentials_still_trigger_reauth(coordinator, coordinator_module, set_now):
+async def test_bad_credentials_trigger_reauth_after_repeated_polls(
+    coordinator, coordinator_module, set_now
+):
+    """Polling only stops for a reauth once several polls in a row are rejected."""
     set_now(2026, 11, 16, 14, 0)
     coordinator.client.async_get_data.side_effect = coordinator_module.MyTNBCredentialsError(
         "bad password"
     )
 
+    for _ in range(coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
     with pytest.raises(_FakeConfigEntryAuthFailed):
         await coordinator._async_update_data()
+
+
+async def test_one_off_login_rejection_keeps_polling(
+    coordinator, coordinator_module, fresh_data, set_now
+):
+    """A stray form-less login page must not end polling (it used to, silently).
+
+    After a success the count starts over, so scattered rejections never add
+    up to a reauth.
+    """
+    set_now(2026, 11, 16, 14, 0)
+    reject = coordinator_module.MyTNBCredentialsError("no SSO form fields")
+    coordinator.client.async_get_data.side_effect = [
+        coordinator_module.MyTNBConnectionError("timeout"),
+        reject,
+        fresh_data,
+        *[reject] * (coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1),
+    ]
+
+    for _ in range(2):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
+    assert await coordinator._async_update_data() is fresh_data
+    for _ in range(coordinator_module.CREDENTIALS_FAILURES_BEFORE_REAUTH - 1):
+        with pytest.raises(_FakeUpdateFailed):
+            await coordinator._async_update_data()
 
 
 def make_coordinator(coordinator_module, fresh_data, bill, **options):
@@ -448,3 +480,180 @@ async def test_no_smart_meter_is_a_clear_update_failure(
 
     with pytest.raises(_FakeUpdateFailed, match="No smart meter found"):
         await coordinator._async_update_data()
+
+
+# --- accounts from the mobile API -------------------------------------------
+
+
+def make_account(coordinator_module, ca="210000000001", *, smart=True, tou=False, days=None, **kw):
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    if days is None:
+        split = {"peak_kwh": 4.0, "peak_rm": 1.5, "offpeak_kwh": 8.0, "offpeak_rm": 2.0} if tou else {}
+        days = [
+            mobile_api.DailyUsage(day=date(2026, 11, d), kwh=12.0, rm=3.5, **split)
+            for d in (14, 15, 16)
+        ]
+    return mobile_api.AccountData(
+        ca_number=ca, name="Home", is_smart_meter=smart, is_prepaid=False, days=days, **kw
+    )
+
+
+@pytest.fixture
+def with_mobile(coordinator, coordinator_module):
+    """The coordinator with a mobile client and a smartliving meter on CA ...01."""
+    coordinator.client.account_number = "210000000001"
+    coordinator.mobile = SimpleNamespace(async_get_all=AsyncMock(return_value={}))
+    return coordinator
+
+
+async def test_accounts_attached_to_data(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    account = make_account(coordinator_module)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+
+    data = await with_mobile._async_update_data()
+
+    assert data.accounts == {account.ca_number: account}
+    assert account.analytics["mean_kwh"] == 12.0
+
+
+async def test_mobile_failure_keeps_previous_accounts(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    account = make_account(coordinator_module)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+    with_mobile.data = await with_mobile._async_update_data()
+
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    with_mobile.mobile.async_get_all.side_effect = mobile_api.MobileConnectionError("down")
+    with_mobile.client.async_get_data.return_value = coordinator_module.SmartMeterData([], [])
+    data = await with_mobile._async_update_data()
+
+    assert data.accounts == {account.ca_number: account}
+
+
+async def test_failed_usage_keeps_previous_usage(with_mobile, coordinator_module, set_now):
+    set_now(2026, 11, 16, 14, 0)
+    good = make_account(coordinator_module, current_usage_kwh=500.0)
+    with_mobile.mobile.async_get_all.return_value = {good.ca_number: good}
+    with_mobile.data = await with_mobile._async_update_data()
+
+    failed = make_account(coordinator_module, days=[], usage_error="MDMS down", amount_due_rm=12.0)
+    with_mobile.mobile.async_get_all.return_value = {failed.ca_number: failed}
+    with_mobile.client.async_get_data.return_value = coordinator_module.SmartMeterData([], [])
+    data = await with_mobile._async_update_data()
+
+    account = data.accounts[failed.ca_number]
+    assert account.days == good.days
+    assert account.current_usage_kwh == 500.0
+    assert account.amount_due_rm == 12.0  # the billing details are still fresh
+
+
+def _imported(coordinator) -> dict[str, list]:
+    """statistic_id -> points, for every _async_insert_statistics call."""
+    return {
+        call.args[0]: call.args[2] for call in coordinator._async_insert_statistics.await_args_list
+    }
+
+
+async def test_daily_statistics_only_where_hourly_is_missing(with_mobile, coordinator_module, set_now):
+    """The smartliving meter's account has hourly series; others get daily ones."""
+    now = set_now(2026, 11, 16, 14, 0)
+    meter = make_account(coordinator_module, "210000000001")
+    other = make_account(coordinator_module, "220000000002")
+    accounts = {a.ca_number: a for a in (meter, other)}
+
+    for account in accounts.values():
+        await with_mobile._async_insert_account_statistics(account, accounts, now)
+
+    imported = _imported(with_mobile)
+    assert set(imported) == {"mytnb:usage_220000000002", "mytnb:cost_220000000002"}
+    # 16 November is today: incomplete, so left out.
+    assert [p.start.day for p in imported["mytnb:usage_220000000002"]] == [14, 15]
+    assert imported["mytnb:usage_220000000002"][0].start.tzinfo is coordinator_module.TIMEZONE
+
+
+async def test_tou_accounts_get_peak_and_offpeak_statistics(with_mobile, coordinator_module, set_now):
+    now = set_now(2026, 11, 16, 14, 0)
+    meter = make_account(coordinator_module, "210000000001", tou=True)
+
+    await with_mobile._async_insert_account_statistics(meter, {meter.ca_number: meter}, now)
+
+    imported = _imported(with_mobile)
+    assert set(imported) == {
+        "mytnb:usage_peak_210000000001",
+        "mytnb:usage_offpeak_210000000001",
+        "mytnb:cost_peak_210000000001",
+        "mytnb:cost_offpeak_210000000001",
+    }
+    assert [p.value for p in imported["mytnb:usage_peak_210000000001"]] == [4.0, 4.0]
+
+
+def test_single_smart_account_has_hourly_without_account_number(with_mobile, coordinator_module):
+    with_mobile.client.account_number = None
+    smart = make_account(coordinator_module, "210000000001")
+    plain = make_account(coordinator_module, "220000000002", smart=False)
+    accounts = {a.ca_number: a for a in (smart, plain)}
+
+    assert with_mobile.has_hourly(smart, accounts)
+    assert not with_mobile.has_hourly(plain, accounts)
+
+    second = make_account(coordinator_module, "230000000003")
+    accounts[second.ca_number] = second
+    assert not with_mobile.has_hourly(smart, accounts)  # ambiguous: import daily
+
+
+def test_meter_account_is_the_hourly_one(with_mobile, coordinator_module):
+    """Its sensors share the smart meter's device; other accounts don't."""
+    meter = make_account(coordinator_module, "210000000001")
+    other = make_account(coordinator_module, "220000000002")
+    with_mobile.data = coordinator_module.SmartMeterData(
+        [], [], accounts={a.ca_number: a for a in (other, meter)}
+    )
+    assert with_mobile.meter_account() is meter
+
+    with_mobile.client.account_number = "990000000009"  # not on this login
+    assert with_mobile.meter_account() is None
+
+    with_mobile.data = None
+    assert with_mobile.meter_account() is None
+
+
+def _half_hours(coordinator_module, *values_by_start):
+    tz = coordinator_module.TIMEZONE
+    return [
+        coordinator_module.EnergyPoint(start=datetime(2026, 12, 1, h, m, tzinfo=tz), value=v)
+        for (h, m), v in values_by_start
+    ]
+
+
+def test_half_hours_are_summed_into_hours(coordinator_module):
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(
+        coordinator_module, ((10, 0), 0.006), ((10, 30), 0.056), ((11, 0), 0.311), ((11, 30), 0.186)
+    )
+
+    hourly = coordinator_module.hourly_totals(points)
+
+    assert hourly == {
+        datetime(2026, 12, 1, 10, tzinfo=tz): pytest.approx(0.062),
+        datetime(2026, 12, 1, 11, tzinfo=tz): pytest.approx(0.497),
+    }
+
+
+def test_half_full_last_hour_is_held_back(coordinator_module):
+    """23:00 published but not 23:30: importing it now would undercount it for good."""
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(coordinator_module, ((22, 0), 0.2), ((22, 30), 0.3), ((23, 0), 0.4))
+
+    assert list(coordinator_module.hourly_totals(points)) == [datetime(2026, 12, 1, 22, tzinfo=tz)]
+
+
+def test_hourly_points_pass_through(coordinator_module):
+    """Points already hourly (one per hour) are kept as they are."""
+    tz = coordinator_module.TIMEZONE
+    points = _half_hours(coordinator_module, ((22, 0), 0.5), ((23, 0), 0.4))
+
+    assert coordinator_module.hourly_totals(points) == {
+        datetime(2026, 12, 1, 22, tzinfo=tz): 0.5,
+        datetime(2026, 12, 1, 23, tzinfo=tz): 0.4,
+    }
