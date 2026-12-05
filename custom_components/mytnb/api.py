@@ -308,7 +308,20 @@ def parse_bill_pdf(pdf: bytes) -> BillData:
         pages = [page.extract_text() or "" for page in reader.pages]
     except Exception as err:  # pypdf raises a variety of errors on bad input
         raise MyTNBError(f"Could not read bill PDF: {err}") from err
-    return parse_bill_text(pages)
+    bill = parse_bill_text(pages)
+    if bill == BillData():
+        # A PDF that isn't a bill, or a layout the patterns don't know. Don't
+        # let it replace a good bill with an empty one.
+        _LOGGER.debug(
+            "Unrecognised bill PDF (%d pages); page 1 text starts: %r",
+            len(pages),
+            (pages[0] if pages else "")[:500],
+        )
+        raise MyTNBError(
+            f"Nothing recognised in the bill PDF ({len(pages)} pages, "
+            f"{sum(len(p) for p in pages)} characters of text)"
+        )
+    return bill
 
 
 def maintenance_window_end(now: datetime) -> datetime | None:
