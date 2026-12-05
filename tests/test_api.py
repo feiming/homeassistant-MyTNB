@@ -434,6 +434,14 @@ def test_parse_bill_pdf_rejects_garbage():
         api.parse_bill_pdf(b"%PDF-1.4 not really a pdf")
 
 
+def test_parse_bill_pdf_rejects_pdf_with_nothing_recognised(monkeypatch):
+    """A readable PDF without any bill values raises instead of giving an empty bill,
+    so the coordinator keeps the previous bill and retries."""
+    monkeypatch.setattr(api, "parse_bill_text", lambda pages: api.BillData())
+    with pytest.raises(api.MyTNBError, match="Nothing recognised"):
+        api.parse_bill_pdf(BILL_PDF)
+
+
 def test_bill_meter_lookup():
     assert EXPECTED_BILL.meter("kWh", "import").usage == 504
     assert EXPECTED_BILL.meter("kWh", "export").current == 19449
