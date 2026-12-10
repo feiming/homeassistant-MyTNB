@@ -80,6 +80,7 @@ class FakeTNB:
     def __init__(self) -> None:
         self.login_body = LOGIN_PAGE
         self.dashboard_bodies: list[str] = [DASHBOARD_PAGE]
+        self.dashboard_status = 200
         # per-metric queues of dict (JSON payload) or int (HTTP status)
         self.timeseries: dict[str, list[dict | int]] = {}
         self.login_count = 0
@@ -127,7 +128,11 @@ class FakeTNB:
         return web.Response(text="")
 
     async def _dashboard(self, request: web.Request) -> web.Response:
-        return web.Response(text=self._pop(self.dashboard_bodies), content_type="text/html")
+        return web.Response(
+            text=self._pop(self.dashboard_bodies),
+            status=self.dashboard_status,
+            content_type="text/html",
+        )
 
     async def _commodity(self, request: web.Request) -> web.Response:
         self.commodity_visits.append(request.match_info["metric"])

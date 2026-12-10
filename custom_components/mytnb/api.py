@@ -116,11 +116,12 @@ def _redirect_backoff(attempt: int) -> float:
 
 # TNB takes the portal down for scheduled maintenance from 23:30 to 00:30
 # Malaysia time every night and rejects sessions meanwhile (issue #2), so
-# callers should avoid fetching inside this window. It is padded by five
-# minutes each side so a fetch neither runs into the start nor hits the
-# portal the instant it comes back.
+# callers should avoid fetching inside this window. It starts five minutes
+# early so a fetch doesn't run into it, and ends half an hour late: the
+# portal can still fail for a while after 00:30 (a poll at 00:36 got
+# HTTP 500s).
 MAINTENANCE_WINDOW_START = time(23, 25)
-MAINTENANCE_WINDOW_END = time(0, 35)
+MAINTENANCE_WINDOW_END = time(1, 0)
 
 
 # Account dashboard paths, joined to _ACCOUNT_BASE at request time.
@@ -369,6 +370,25 @@ def _safe_error(err: Exception) -> str:
     carry the contract account number (caNo) and the meter id (sdpudcid).
     """
     return _URL_QUERY_RE.sub(r"\1", str(err))
+
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_HIDDEN_RE = re.compile(r"(?is)<(script|style|head)\b.*?</\1>")
+_PAGE_ERROR_MAX = 300
+
+
+def page_error_text(html: str) -> str:
+    """The visible text of an error page, collapsed and shortened for a log line.
+
+    The smartliving portal answers failures with an HTML page whose text
+    ("An Error Has Occurred. ...") is the only hint at what went wrong.
+    """
+    text = " ".join(_TAG_RE.sub(" ", _HIDDEN_RE.sub(" ", html)).replace("&nbsp;", " ").split())
+    if not text:
+        return "(empty page)"
+    if len(text) > _PAGE_ERROR_MAX:
+        text = text[: _PAGE_ERROR_MAX - 1] + "…"
+    return text
 
 
 def _is_login_url(url: Any) -> bool:
@@ -668,8 +688,16 @@ class MyTNBClient:
                                 f"Dashboard request rejected with status {response.status}"
                             )
                         text = ""
+                    elif response.status >= 400:
+                        # Keep TNB's own error text: it says whether the
+                        # portal itself is down, which the status alone doesn't.
+                        message = page_error_text(await response.text(errors="replace"))
+                        _LOGGER.debug("MyTNB dashboard failed: %s; %s", trace, self._session_state())
+                        raise MyTNBConnectionError(
+                            f"Smart meter portal returned HTTP {response.status} "
+                            f"({response.reason}): {message}"
+                        )
                     else:
-                        response.raise_for_status()
                         text = await response.text()
             except aiohttp.TooManyRedirects as err:
                 # A login redirect loop happens both for dead sessions and

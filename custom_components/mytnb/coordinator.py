@@ -29,8 +29,8 @@ from .api import (
     BillData,
     EnergyPoint,
     MyTNBAuthError,
-    MyTNBClient,
     MyTNBConnectionError,
+    MyTNBClient,
     MyTNBCredentialsError,
     MyTNBError,
     MyTNBNoSmartMeterError,
@@ -52,6 +52,7 @@ from .const import (
     DOMAIN,
     FETCH_WINDOW,
     NEW_BILL_GRACE,
+    RETRY_AFTER_FAILURE,
 )
 from .mobile_api import AccountData, MobileAPIError, MyTNBMobileClient
 
@@ -124,6 +125,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
             # reauthenticates, so don't let one odd login page do that.
             # Logged every time: HA only logs the first of a run of failures.
             self._credentials_failures += 1
+            self.update_interval = RETRY_AFTER_FAILURE
             if self._credentials_failures >= CREDENTIALS_FAILURES_BEFORE_REAUTH:
                 raise ConfigEntryAuthFailed(f"Authentication with MyTNB failed: {err}") from err
             _LOGGER.warning(
@@ -134,16 +136,8 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
                 err,
             )
             raise UpdateFailed(f"MyTNB login rejected, will retry: {err}") from err
-        except MyTNBAuthError as err:
-            # TNB rejects sessions for a while around midnight each night, so
-            # even a freshly logged-in session keeps being redirected to the
-            # login page (issue #2). The password is fine, so retry on the next
-            # poll instead of stopping updates until the user reauthenticates.
-            raise UpdateFailed(f"MyTNB session rejected, will retry: {err}") from err
-        except MyTNBNoSmartMeterError as err:
-            raise UpdateFailed(f"No smart meter found on this MyTNB account: {err}") from err
-        except MyTNBConnectionError as err:
-            raise UpdateFailed(f"Could not fetch data from MyTNB: {err}") from err
+        except MyTNBError as err:
+            return await self._async_update_without_smart_meter(err, now)
         self._credentials_failures = 0
 
         meter = self.client.sdpudcid
@@ -153,7 +147,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         await self._async_insert_statistics(
             f"{DOMAIN}:cost_{meter}", "MyTNB Cost", data.cost, CURRENCY_MYR
         )
-        data.accounts = await self._async_fetch_accounts()
+        data.accounts, _ = await self._async_fetch_accounts()
         for account in data.accounts.values():
             await self._async_insert_account_statistics(account, data.accounts, now)
         if self.bill_due(now):
@@ -161,16 +155,63 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         data.bill = self.bill
         return data
 
-    async def _async_fetch_accounts(self) -> dict[str, AccountData]:
+    async def _async_update_without_smart_meter(
+        self, err: MyTNBError, now: datetime
+    ) -> SmartMeterData:
+        """Carry on with the myTNB app's data while the smart meter portal fails.
+
+        The portal (smartliving) and the app's API are separate TNB systems,
+        and the portal can be down for hours (HTTP 500 for every page) while
+        the app's API works. So the account sensors keep updating, the smart
+        meter sensors keep their last values, and the portal is retried after
+        RETRY_AFTER_FAILURE rather than the full update interval. Only when
+        the app's API fails too is the update a failure.
+        """
+        # A rejected session around midnight (issue #2) or a portal outage:
+        # the password is fine, so never ask to reauthenticate here.
+        # Logged every time: HA only logs the first of a run of failures.
+        self.update_interval = RETRY_AFTER_FAILURE
+        if isinstance(err, MyTNBAuthError):
+            summary = f"MyTNB session rejected, will retry: {err}"
+        elif isinstance(err, MyTNBNoSmartMeterError):
+            summary = f"No smart meter found on this MyTNB account: {err}"
+        else:
+            summary = f"Could not fetch data from MyTNB: {err}"
+        _LOGGER.warning(
+            "MyTNB smart meter portal failed; keeping the last smart meter values and "
+            "retrying in %s. TNB said: %s",
+            RETRY_AFTER_FAILURE,
+            err,
+        )
+
+        accounts, fetched = await self._async_fetch_accounts()
+        if not fetched:
+            raise UpdateFailed(summary) from err
+
+        previous = self.data
+        data = SmartMeterData(
+            usage=previous.usage if previous is not None else [],
+            cost=previous.cost if previous is not None else [],
+            accounts=accounts,
+        )
+        for account in accounts.values():
+            await self._async_insert_account_statistics(account, accounts, now)
+        # Fetching the bill logs in through the portal too, so it would only
+        # fail; the next successful poll catches up on a due bill.
+        data.bill = self.bill
+        return data
+
+    async def _async_fetch_accounts(self) -> tuple[dict[str, AccountData], bool]:
         """Every account's details from the mobile API.
 
         They only supplement the smart meter data, so a failure keeps the
         previous details instead of failing the update, and an account whose
-        usage couldn't be fetched keeps its previous usage.
+        usage couldn't be fetched keeps its previous usage. The flag says
+        whether the details are fresh (False: the previous ones, or none).
         """
         previous: dict[str, AccountData] = self.data.accounts if self.data is not None else {}
         if self.mobile is None:
-            return previous
+            return previous, False
         try:
             accounts = await self.mobile.async_get_all(self.selected_accounts)
         except MobileAPIError as err:
@@ -179,14 +220,14 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
                 "previous ones: %s",
                 err,
             )
-            return previous
+            return previous, False
         for ca, account in accounts.items():
             if account.usage_error and (old := previous.get(ca)) is not None:
                 _keep_usage(account, old)
             account.analytics = summarize(
                 account.days, account.current_usage_kwh, account.current_cost_rm
             )
-        return accounts
+        return accounts, True
 
     def has_hourly(self, account: AccountData, accounts: dict[str, AccountData]) -> bool:
         """Whether the smartliving meter (hourly data) is this account's.

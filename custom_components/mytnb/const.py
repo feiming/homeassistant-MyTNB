@@ -18,6 +18,9 @@ DEFAULT_UPDATE_INTERVAL_HOURS = 6
 # How far back each refresh looks; statistics imports are incremental, so
 # this only needs to comfortably cover TNB's ~2-day data publication lag.
 FETCH_WINDOW = timedelta(days=30)
+# After the smart meter portal fails, poll again this soon instead of waiting
+# for the full update interval; a successful poll goes back to the interval.
+RETRY_AFTER_FAILURE = timedelta(hours=1)
 
 # A login page without the SSO form usually means a wrong password, but TNB
 # also serves form-less error/WAF pages now and then. A reauth stops polling

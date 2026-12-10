@@ -66,6 +66,34 @@ async def test_dashboard_never_propagates_raises_auth_error(client, fake_tnb):
     assert not isinstance(exc_info.value, api.MyTNBCredentialsError)
 
 
+# What the smartliving portal served for every page during a December 2026 outage.
+PORTAL_ERROR_PAGE = """<!DOCTYPE html><html><head><title>Energy Engage</title>
+<script type="text/javascript">var x = 1;</script></head>
+<body><div id="header">Energy Engage &nbsp;</div>
+<h1>An Error Has Occurred.</h1>
+<p>We're sorry, but an error has been encountered. If you continue to encounter
+this problem, please contact your utility.</p></body></html>"""
+
+
+async def test_portal_error_page_text_is_in_the_error(client, fake_tnb):
+    """A 500 from the portal is a connection error that carries TNB's message."""
+    fake_tnb.dashboard_status = 500
+    fake_tnb.dashboard_bodies = [PORTAL_ERROR_PAGE]
+    with pytest.raises(api.MyTNBConnectionError) as exc_info:
+        await client.async_authenticate()
+    message = str(exc_info.value)
+    assert "HTTP 500" in message
+    assert "An Error Has Occurred. We're sorry, but an error has been encountered." in message
+    assert "var x" not in message
+
+
+def test_page_error_text_is_short_and_plain():
+    assert api.page_error_text("") == "(empty page)"
+    assert api.page_error_text("<p>a&nbsp;\n  b</p>") == "a b"
+    long = api.page_error_text("<p>" + "x" * 1000 + "</p>")
+    assert len(long) == 300 and long.endswith("…")
+
+
 NO_METER_DASHBOARD = (
     '<script>var x = {"billcyclesurn":"/billcycle?orgname=TNB&accountnumber=123",'
     '"commodities":[]};</script>'
@@ -365,10 +393,10 @@ def test_extract_smartmeter_path():
     ("now", "expected_end"),
     [
         ((2026, 7, 15, 23, 24), None),
-        ((2026, 7, 15, 23, 25), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 15), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 34), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 35), None),
+        ((2026, 7, 15, 23, 25), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 0, 15), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 0, 59), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 1, 0), None),
         ((2026, 7, 16, 12, 0), None),
     ],
 )
@@ -382,7 +410,7 @@ def test_maintenance_window_uses_malaysia_time():
     """A UTC timestamp is judged by its Malaysia-time clock, not its own."""
     # 16:15 UTC is 00:15 the next day in Malaysia.
     end = api.maintenance_window_end(datetime(2026, 7, 15, 16, 15, tzinfo=ZoneInfo("UTC")))
-    assert end == datetime(2026, 7, 16, 0, 35, tzinfo=api.TIMEZONE)
+    assert end == datetime(2026, 7, 16, 1, 0, tzinfo=api.TIMEZONE)
 
 
 # --------------------------------------------------------------------------- #

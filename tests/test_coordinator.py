@@ -37,7 +37,9 @@ class _FakeDataUpdateCoordinator:
 
 
 class _FakeUpdateFailed(Exception):
-    pass
+    def __init__(self, *args, retry_after=None) -> None:
+        super().__init__(*args)
+        self.retry_after = retry_after
 
 
 class _FakeConfigEntryAuthFailed(Exception):
@@ -138,9 +140,9 @@ async def test_poll_outside_window_fetches(coordinator, fresh_data, set_now):
 @pytest.mark.parametrize(
     ("now", "expected_delay"),
     [
-        ((2026, 11, 16, 23, 30), timedelta(hours=1, minutes=5)),
-        ((2026, 11, 16, 23, 59), timedelta(minutes=36)),
-        ((2026, 11, 17, 0, 15), timedelta(minutes=20)),
+        ((2026, 11, 16, 23, 30), timedelta(hours=1, minutes=30)),
+        ((2026, 11, 16, 23, 59), timedelta(hours=1, minutes=1)),
+        ((2026, 11, 17, 0, 15), timedelta(minutes=45)),
     ],
 )
 async def test_poll_in_window_is_deferred(
@@ -166,9 +168,9 @@ async def test_interval_restored_after_deferred_poll(
     coordinator.data = coordinator_module.SmartMeterData(usage=[], cost=[])
     set_now(2026, 11, 17, 0, 15)
     await coordinator._async_update_data()
-    assert coordinator.update_interval == timedelta(minutes=20)
+    assert coordinator.update_interval == timedelta(minutes=45)
 
-    set_now(2026, 11, 17, 0, 35)
+    set_now(2026, 11, 17, 1, 0)
     assert await coordinator._async_update_data() is fresh_data
 
     coordinator.client.async_get_data.assert_awaited_once()
@@ -200,9 +202,9 @@ async def test_configured_interval_is_respected(coordinator_module, fresh_data, 
 
     set_now(2026, 11, 17, 0, 0)
     await coord._async_update_data()
-    assert coord.update_interval == timedelta(minutes=35)
+    assert coord.update_interval == timedelta(hours=1)
 
-    set_now(2026, 11, 17, 0, 35)
+    set_now(2026, 11, 17, 1, 0)
     await coord._async_update_data()
     assert coord.update_interval == timedelta(hours=12)
 
@@ -657,3 +659,67 @@ def test_hourly_points_pass_through(coordinator_module):
         datetime(2026, 12, 1, 22, tzinfo=tz): 0.5,
         datetime(2026, 12, 1, 23, tzinfo=tz): 0.4,
     }
+
+
+# --- smart meter portal outages ----------------------------------------------
+
+
+async def test_portal_failure_keeps_meter_values_and_updates_accounts(
+    with_mobile, coordinator_module, set_now, caplog
+):
+    """The app's API still works while the portal is down: no sensor goes unavailable."""
+    set_now(2026, 12, 11, 4, 57)
+    hour = datetime(2026, 12, 9, 10, tzinfo=coordinator_module.TIMEZONE)
+    with_mobile.data = coordinator_module.SmartMeterData(
+        usage=[coordinator_module.EnergyPoint(hour, 1.5)],
+        cost=[coordinator_module.EnergyPoint(hour, 0.4)],
+    )
+    account = make_account(coordinator_module)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+    with_mobile.client.async_get_data.side_effect = coordinator_module.MyTNBConnectionError(
+        "Smart meter portal returned HTTP 500 (Internal Server Error): An Error Has Occurred."
+    )
+
+    data = await with_mobile._async_update_data()
+
+    assert data.usage == with_mobile.data.usage
+    assert data.cost == with_mobile.data.cost
+    assert data.accounts == {account.ca_number: account}
+    assert with_mobile.update_interval == coordinator_module.RETRY_AFTER_FAILURE
+    assert "An Error Has Occurred." in caplog.text
+    # The bill would log in through the failing portal too.
+    with_mobile.client.async_get_bill.assert_not_awaited()
+
+
+async def test_portal_and_app_failing_is_an_update_failure(
+    with_mobile, coordinator_module, set_now
+):
+    set_now(2026, 12, 11, 4, 57)
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    with_mobile.mobile.async_get_all.side_effect = mobile_api.MobileConnectionError("down")
+    with_mobile.client.async_get_data.side_effect = coordinator_module.MyTNBConnectionError("500")
+
+    with pytest.raises(_FakeUpdateFailed, match="Could not fetch data from MyTNB: 500"):
+        await with_mobile._async_update_data()
+    assert with_mobile.update_interval == coordinator_module.RETRY_AFTER_FAILURE
+
+
+async def test_failure_retries_sooner_then_success_restores_interval(
+    coordinator, coordinator_module, fresh_data, set_now, caplog
+):
+    """A failed poll is retried within the hour, not a whole interval later."""
+    set_now(2026, 12, 11, 0, 36)
+    coordinator.client.async_get_data.side_effect = [
+        coordinator_module.MyTNBConnectionError("HTTP 500: An Error Has Occurred."),
+        fresh_data,
+    ]
+
+    with pytest.raises(_FakeUpdateFailed):
+        await coordinator._async_update_data()
+    assert coordinator.update_interval == timedelta(hours=1)
+    # Logged by the integration every time; HA itself logs only the first.
+    assert "TNB said: HTTP 500: An Error Has Occurred." in caplog.text
+
+    set_now(2026, 12, 11, 1, 36)
+    assert await coordinator._async_update_data() is fresh_data
+    assert coordinator.update_interval == timedelta(hours=6)

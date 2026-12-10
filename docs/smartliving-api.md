@@ -159,17 +159,34 @@ expired session gets the HTML login page instead of JSON.
 TNB takes the portal down every night from 23:30 to 00:30 Malaysia time and
 rejects sessions meanwhile, so nothing useful can be fetched then.
 
-The integration avoids the window, padded by five minutes on each side
-(23:25 to 00:35):
+The integration avoids the window, starting five minutes early and ending
+half an hour late (23:25 to 01:00), because the portal can still fail for a
+while after 00:30:
 
 - **Polls:** a poll due inside the window is skipped. The sensors keep the
-  previous values, and the next poll is scheduled for 00:35. The first poll
+  previous values, and the next poll is scheduled for 01:00. The first poll
   after Home Assistant starts runs anyway, because there's nothing to show yet.
 - **Bill checks:** they're skipped inside the window and picked up by the next
   poll after it.
 
 The window is set in `api.py` (`MAINTENANCE_WINDOW_START` and
 `MAINTENANCE_WINDOW_END`).
+
+## Outages
+
+The portal can also be down outside the window, for hours: in December 2026
+every page, the dashboard included, answered HTTP 500 with an "An Error Has
+Occurred" page while login and the app's API kept working. When the portal
+fails:
+
+- The warning in the log includes TNB's own error text, on every failed poll
+  (Home Assistant itself logs only the first of a run of failures).
+- The smart meter sensors keep their last values and the account sensors keep
+  updating from the app's API. Only if the app's API fails too do the sensors
+  go unavailable.
+- The next poll is an hour later (`RETRY_AFTER_FAILURE` in `const.py`), not a
+  whole update interval. The hours missed are filled in once the portal is
+  back, since every poll fetches the last 30 days.
 
 ## Account details from the app's API
 

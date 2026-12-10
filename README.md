@@ -125,7 +125,7 @@ After setup, **Settings → Devices & services → Tenaga Nasional → Configure
 | Polling interval (hours) | 6 | How often smart meter usage and cost are fetched. |
 | Fetch latest bill | on | Turn off to stop downloading bills; the bill sensors are removed. |
 | Bill check day of the month | 1 | From this day, checks daily until the new bill (dated up to 7 days before it) is in, then waits for next month. Days past a month's end (e.g. 31) fall on its last day. |
-| Bill check time | 09:00 | Malaysia time. Skipped during TNB's nightly maintenance (23:25–00:35). |
+| Bill check time | 09:00 | Malaysia time. Skipped during TNB's nightly maintenance (23:25–01:00). |
 | Accounts | all | Shown when the login has more than one electricity account. |
 
 The bill is also fetched once when Home Assistant starts. A bill is recognised
