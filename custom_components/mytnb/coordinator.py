@@ -15,6 +15,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
@@ -45,6 +46,7 @@ from .const import (
     CONF_UPDATE_INTERVAL_HOURS,
     CREDENTIALS_FAILURES_BEFORE_REAUTH,
     CURRENCY_MYR,
+    DAILY_FALLBACK_AFTER,
     DEFAULT_BILL_ENABLED,
     DEFAULT_BILL_DAY,
     DEFAULT_BILL_TIME,
@@ -103,6 +105,15 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         self.bill_fetched_at: datetime | None = None
         self._credentials_failures = 0
 
+    @property
+    def meter_id(self) -> str:
+        """The smart meter's id (sdpudcid), even while the portal is down.
+
+        Setup made it the entry's unique id, so it's known before (or
+        without) a successful login. Entity ids and statistic ids use it.
+        """
+        return str(self.config_entry.unique_id or self.client.sdpudcid)
+
     async def _async_update_data(self) -> SmartMeterData:
         """Fetch data and import it into long-term statistics."""
         now = datetime.now(TIMEZONE)
@@ -140,14 +151,8 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
             return await self._async_update_without_smart_meter(err, now)
         self._credentials_failures = 0
 
-        meter = self.client.sdpudcid
-        await self._async_insert_statistics(
-            f"{DOMAIN}:usage_{meter}", "MyTNB Usage", data.usage, UnitOfEnergy.KILO_WATT_HOUR
-        )
-        await self._async_insert_statistics(
-            f"{DOMAIN}:cost_{meter}", "MyTNB Cost", data.cost, CURRENCY_MYR
-        )
         data.accounts, _ = await self._async_fetch_accounts()
+        await self._async_import_meter_statistics(data, now)
         for account in data.accounts.values():
             await self._async_insert_account_statistics(account, data.accounts, now)
         if self.bill_due(now):
@@ -188,18 +193,117 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if not fetched:
             raise UpdateFailed(summary) from err
 
-        previous = self.data
-        data = SmartMeterData(
-            usage=previous.usage if previous is not None else [],
-            cost=previous.cost if previous is not None else [],
-            accounts=accounts,
-        )
+        data = SmartMeterData(usage=[], cost=[], accounts=accounts)
+        if (previous := self.data) is not None:
+            # Only the portal's own points: daily ones are rebuilt below.
+            data.usage = _portal_points(previous.usage, previous.daily_from)
+            data.cost = _portal_points(previous.cost, previous.daily_from)
+        # The statistics merge the app's days in at lower priority themselves,
+        # so they get only the portal's points.
+        await self._async_import_meter_statistics(data, now)
+        if (meter := self._meter_account_in(accounts)) is not None:
+            _continue_with_daily(data, meter)
         for account in accounts.values():
             await self._async_insert_account_statistics(account, accounts, now)
         # Fetching the bill logs in through the portal too, so it would only
         # fail; the next successful poll catches up on a due bill.
         data.bill = self.bill
         return data
+
+    def _meter_account_in(self, accounts: dict[str, AccountData]) -> AccountData | None:
+        return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
+
+    async def _async_import_meter_statistics(self, data: SmartMeterData, now: datetime) -> None:
+        """Import the smart meter's usage and cost: hourly first, daily as a fallback.
+
+        Per day, the portal's hourly data wins over anything stored, and the
+        app's daily figures only fill days with no hourly data at all that
+        ended DAILY_FALLBACK_AFTER ago (until then the portal may still send
+        them). A daily figure goes in as one value at 23:00 and is replaced
+        once the portal has that day's hours. See merge_meter_hours.
+        """
+        today = now.astimezone(TIMEZONE).date()
+        window_start = datetime.combine(today - FETCH_WINDOW, time(), TIMEZONE)
+        cutoff = today - DAILY_FALLBACK_AFTER
+        meter = self._meter_account_in(data.accounts)
+        for key, label, attr, unit, points in (
+            ("usage", "Usage", "kwh", UnitOfEnergy.KILO_WATT_HOUR, data.usage),
+            ("cost", "Cost", "rm", CURRENCY_MYR, data.cost),
+        ):
+            daily = {
+                d.day: getattr(d, attr)
+                for d in (meter.days if meter is not None else [])
+                if d.published and window_start.date() <= d.day < cutoff
+            }
+            portal = {h: v for h, v in hourly_totals(points).items() if h >= window_start}
+            await self._async_merge_statistics(
+                f"{DOMAIN}:{key}_{self.meter_id}", f"MyTNB {label}", unit, window_start, portal, daily
+            )
+
+    async def _async_merge_statistics(
+        self,
+        statistic_id: str,
+        name: str,
+        unit: str,
+        window_start: datetime,
+        portal: dict[datetime, float],
+        daily: dict[date, float],
+    ) -> None:
+        """Rewrite the hours from window_start on, merged, with running sums redone."""
+        if not portal and not daily:
+            return
+        recorder = get_instance(self.hass)
+        rows = (
+            await recorder.async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                window_start,
+                None,
+                {statistic_id},
+                "hour",
+                None,
+                {"state", "sum"},
+            )
+        ).get(statistic_id, [])
+        stored = {
+            datetime.fromtimestamp(r["start"], tz=TIMEZONE): (r.get("state") or 0.0, r.get("sum") or 0.0)
+            for r in rows
+        }
+        if rows:
+            # The running sum just before the window.
+            cumulative = (rows[0].get("sum") or 0.0) - (rows[0].get("state") or 0.0)
+        else:
+            last = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
+            )
+            cumulative = (last[statistic_id][0]["sum"] or 0.0) if last.get(statistic_id) else 0.0
+
+        merged = merge_meter_hours({h: v for h, (v, _) in stored.items()}, portal, daily)
+        stats: list[StatisticData] = []
+        for hour in sorted(merged):
+            value = merged[hour]
+            cumulative += value
+            old = stored.get(hour)
+            if old is None or abs(old[0] - value) > 1e-9 or abs(old[1] - cumulative) > 1e-6:
+                stats.append(StatisticData(start=hour, state=value, sum=cumulative))
+        if not stats:
+            return
+        async_add_external_statistics(self.hass, self._metadata(statistic_id, name, unit), stats)
+        _LOGGER.debug("Wrote %d statistics into %s", len(stats), statistic_id)
+
+    @staticmethod
+    def _metadata(statistic_id: str, name: str, unit: str) -> StatisticMetaData:
+        return StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name=name,
+            source=DOMAIN,
+            statistic_id=statistic_id,
+            unit_class=EnergyConverter.UNIT_CLASS
+            if unit == UnitOfEnergy.KILO_WATT_HOUR
+            else None,
+            unit_of_measurement=unit,
+        )
 
     async def _async_fetch_accounts(self) -> tuple[dict[str, AccountData], bool]:
         """Every account's details from the mobile API.
@@ -366,7 +470,11 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         return True
 
     async def _async_insert_statistics(
-        self, statistic_id: str, name: str, points: list[EnergyPoint], unit: str
+        self,
+        statistic_id: str,
+        name: str,
+        points: list[EnergyPoint],
+        unit: str,
     ) -> None:
         """Import points as external long-term statistics.
 
@@ -403,18 +511,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if not stats:
             return
 
-        metadata = StatisticMetaData(
-            mean_type=StatisticMeanType.NONE,
-            has_sum=True,
-            name=name,
-            source=DOMAIN,
-            statistic_id=statistic_id,
-            unit_class=EnergyConverter.UNIT_CLASS
-            if unit == UnitOfEnergy.KILO_WATT_HOUR
-            else None,
-            unit_of_measurement=unit,
-        )
-        async_add_external_statistics(self.hass, metadata, stats)
+        async_add_external_statistics(self.hass, self._metadata(statistic_id, name, unit), stats)
         _LOGGER.debug("Imported %d statistics into %s", len(stats), statistic_id)
 
 
@@ -422,8 +519,8 @@ def hourly_totals(points: list[EnergyPoint]) -> dict[datetime, float]:
     """Sum sub-hourly points into their hour (statistics are hourly).
 
     A last hour with fewer points than the others (23:00 published, 23:30
-    not yet) is left out: imports never revisit an hour, so importing it
-    half-full would undercount it for good. The next poll imports it whole.
+    not yet) is left out rather than imported half-full; the next poll
+    imports it whole.
     """
     hourly: dict[datetime, float] = {}
     counts: dict[datetime, int] = {}
@@ -436,6 +533,66 @@ def hourly_totals(points: list[EnergyPoint]) -> dict[datetime, float]:
         if counts[last] < max(counts.values()):
             del hourly[last]
     return hourly
+
+
+def _end_of_day(day: date) -> datetime:
+    return datetime.combine(day, time(23), TIMEZONE)
+
+
+def merge_meter_hours(
+    stored: dict[datetime, float],
+    portal: dict[datetime, float],
+    daily: dict[date, float],
+) -> dict[datetime, float]:
+    """The smart meter's hours: the portal's first, then stored ones, daily last.
+
+    A day stored as a single 23:00 value was filled in from a daily figure;
+    once the portal has hours for that day they replace it (the 23:00 value
+    becomes the portal's 23:00 hour, or zero until the portal has it). A
+    daily figure is only used for a day with no hourly data, stored or new.
+    """
+    by_day: dict[date, list[datetime]] = {}
+    for hour in stored:
+        by_day.setdefault(hour.astimezone(TIMEZONE).date(), []).append(hour)
+    daily_days = {
+        day for day, hours in by_day.items()
+        if len(hours) == 1 and hours[0] == _end_of_day(day)
+    }
+    hourly_days = set(by_day) - daily_days
+    portal_days = {hour.astimezone(TIMEZONE).date() for hour in portal}
+
+    merged = dict(stored)
+    for day in daily_days & portal_days:
+        merged[_end_of_day(day)] = 0.0
+    for day, value in daily.items():
+        if day not in hourly_days and day not in portal_days:
+            merged[_end_of_day(day)] = value
+    merged.update(portal)
+    return merged
+
+
+def _portal_points(points: list[EnergyPoint], daily_from: datetime | None) -> list[EnergyPoint]:
+    """The points that came from the portal, without daily fallback ones."""
+    if daily_from is None:
+        return points
+    return [p for p in points if p.start < daily_from]
+
+
+def _continue_with_daily(data: SmartMeterData, meter: AccountData) -> None:
+    """Continue the portal's usage and cost with the app's later daily figures.
+
+    Days from the one after the portal's last point on, as one point each at
+    midnight. The latest usage sensors then show the latest day's total and
+    the monthly sums stay whole.
+    """
+    last_day = data.usage[-1].start.astimezone(TIMEZONE).date() if data.usage else None
+    days = [d for d in meter.days if d.published and (last_day is None or d.day > last_day)]
+    if not days:
+        return
+    starts = [datetime.combine(d.day, time(), TIMEZONE) for d in days]
+    data.daily_from = starts[0]
+    data.usage = [*data.usage, *(EnergyPoint(t, d.kwh) for t, d in zip(starts, days))]
+    data.cost = [*data.cost, *(EnergyPoint(t, d.rm) for t, d in zip(starts, days))]
 
 
 def _keep_usage(account: AccountData, previous: AccountData) -> None:

@@ -21,6 +21,12 @@ FETCH_WINDOW = timedelta(days=30)
 # After the smart meter portal fails, poll again this soon instead of waiting
 # for the full update interval; a successful poll goes back to the interval.
 RETRY_AFTER_FAILURE = timedelta(hours=1)
+# While the portal is down, a day still missing from the smart meter's
+# statistics this long after it ended is filled in from the app's daily
+# usage, as one value at 23:00. Hourly detail for that day is then lost for
+# good (imports never revisit an hour), so short outages are left for the
+# portal to fill in once it's back.
+DAILY_FALLBACK_AFTER = timedelta(days=3)
 
 # A login page without the SSO form usually means a wrong password, but TNB
 # also serves form-less error/WAF pages now and then. A reauth stops polling

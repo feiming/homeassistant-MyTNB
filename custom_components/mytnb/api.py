@@ -201,6 +201,9 @@ class SmartMeterData:
     bill: BillData | None = None
     # mobile_api.AccountData by CA number, filled in by the coordinator.
     accounts: dict[str, Any] = field(default_factory=dict)
+    # While the portal is down, usage and cost continue with one point per
+    # day from the app's API; this is where those daily points start.
+    daily_from: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -122,9 +122,10 @@ def coordinator(coordinator_module, fresh_data, bill):
         async_get_data=AsyncMock(return_value=fresh_data),
         async_get_bill=AsyncMock(return_value=bill),
     )
-    entry = SimpleNamespace(options={})
+    entry = SimpleNamespace(options={}, unique_id="40000000000020022594")
     coord = coordinator_module.MyTNBCoordinator(MagicMock(), entry, client)
     coord._async_insert_statistics = AsyncMock()
+    coord._async_merge_statistics = AsyncMock()
     return coord
 
 
@@ -195,9 +196,12 @@ async def test_configured_interval_is_respected(coordinator_module, fresh_data, 
         async_get_data=AsyncMock(return_value=fresh_data),
         async_get_bill=AsyncMock(return_value=None),
     )
-    entry = SimpleNamespace(options={coordinator_module.CONF_UPDATE_INTERVAL_HOURS: 12})
+    entry = SimpleNamespace(
+        options={coordinator_module.CONF_UPDATE_INTERVAL_HOURS: 12}, unique_id=None
+    )
     coord = coordinator_module.MyTNBCoordinator(MagicMock(), entry, client)
     coord._async_insert_statistics = AsyncMock()
+    coord._async_merge_statistics = AsyncMock()
     coord.data = fresh_data
 
     set_now(2026, 11, 17, 0, 0)
@@ -269,9 +273,10 @@ def make_coordinator(coordinator_module, fresh_data, bill, **options):
         async_get_bill=AsyncMock(return_value=bill),
     )
     coord = coordinator_module.MyTNBCoordinator(
-        MagicMock(), SimpleNamespace(options=options), client
+        MagicMock(), SimpleNamespace(options=options, unique_id=None), client
     )
     coord._async_insert_statistics = AsyncMock()
+    coord._async_merge_statistics = AsyncMock()
     return coord
 
 
@@ -723,3 +728,187 @@ async def test_failure_retries_sooner_then_success_restores_interval(
     set_now(2026, 12, 11, 1, 36)
     assert await coordinator._async_update_data() is fresh_data
     assert coordinator.update_interval == timedelta(hours=6)
+
+
+# --- daily fallback from the app's API ---------------------------------------
+
+
+def _day(coordinator_module, y, m, d, kwh, rm):
+    mobile_api = sys.modules[f"{_PACKAGE}.mobile_api"]
+    return mobile_api.DailyUsage(day=date(y, m, d), kwh=kwh, rm=rm)
+
+
+def _at(coordinator_module, *args):
+    return datetime(*args, tzinfo=coordinator_module.TIMEZONE)
+
+
+@pytest.fixture
+def portal_down(with_mobile, coordinator_module):
+    """Portal failing; hourly data up to 9 Dec 10:00; the app has 7-11 Dec."""
+    cm = coordinator_module
+    with_mobile.client.async_get_data.side_effect = cm.MyTNBConnectionError("HTTP 500")
+    with_mobile.client.sdpudcid = None  # a failed login clears it
+    with_mobile.data = cm.SmartMeterData(
+        usage=[cm.EnergyPoint(_at(cm, 2026, 12, 9, h), 1.0) for h in range(11)],
+        cost=[cm.EnergyPoint(_at(cm, 2026, 12, 9, h), 0.25) for h in range(11)],
+    )
+    days = [
+        _day(cm, 2026, 12, 7, 21.0, 5.68),
+        _day(cm, 2026, 12, 8, 23.0, 6.22),
+        _day(cm, 2026, 12, 9, 21.0, 5.68),
+        _day(cm, 2026, 12, 10, 19.0, 5.14),
+        _day(cm, 2026, 12, 11, 0.0, 0.0),  # not published yet
+    ]
+    account = make_account(cm, days=days)
+    with_mobile.mobile.async_get_all.return_value = {account.ca_number: account}
+    return with_mobile
+
+
+async def test_sensors_continue_with_daily_figures(portal_down, coordinator_module, set_now):
+    cm = coordinator_module
+    set_now(2026, 12, 11, 9, 0)
+
+    data = await portal_down._async_update_data()
+
+    # The portal's hours stay; 10 Dec (after the last hourly day) is added whole.
+    assert data.daily_from == _at(cm, 2026, 12, 10)
+    assert data.usage[-1] == cm.EnergyPoint(_at(cm, 2026, 12, 10), 19.0)
+    assert data.cost[-1] == cm.EnergyPoint(_at(cm, 2026, 12, 10), 5.14)
+    assert len(data.usage) == 12
+
+
+async def test_daily_points_are_rebuilt_not_repeated(portal_down, coordinator_module, set_now):
+    set_now(2026, 12, 11, 9, 0)
+    portal_down.data = await portal_down._async_update_data()
+
+    data = await portal_down._async_update_data()
+
+    assert len(data.usage) == 12
+    assert data.daily_from == _at(coordinator_module, 2026, 12, 10)
+
+
+async def test_portal_back_drops_daily_figures(portal_down, coordinator_module, fresh_data, set_now):
+    set_now(2026, 12, 11, 9, 0)
+    portal_down.data = await portal_down._async_update_data()
+    portal_down.client.async_get_data.side_effect = None
+    portal_down.client.async_get_data.return_value = fresh_data
+
+    data = await portal_down._async_update_data()
+
+    assert data.daily_from is None
+
+
+async def test_statistics_get_portal_hours_and_only_old_days(
+    portal_down, coordinator_module, set_now
+):
+    """Daily figures are offered only for days that ended 3+ days ago."""
+    cm = coordinator_module
+    set_now(2026, 12, 11, 9, 0)
+
+    await portal_down._async_update_data()
+
+    calls = {c.args[0]: c.args for c in portal_down._async_merge_statistics.await_args_list}
+    _, _, _, start, portal, daily = calls["mytnb:usage_40000000000020022594"]
+    assert start == _at(cm, 2026, 11, 11)
+    assert portal == {_at(cm, 2026, 12, 9, h): 1.0 for h in range(11)}
+    assert daily == {date(2026, 12, 7): 21.0}
+    assert calls["mytnb:cost_40000000000020022594"][5] == {date(2026, 12, 7): 5.68}
+
+
+async def test_meter_id_known_while_portal_down(portal_down):
+    """Entity and statistic ids must not become 'None_...' after a restart in an outage."""
+    assert portal_down.client.sdpudcid is None
+    assert portal_down.meter_id == "40000000000020022594"
+
+
+def test_merge_daily_fills_only_days_without_hours(coordinator_module):
+    cm = coordinator_module
+    stored = {_at(cm, 2026, 12, 6, h): 1.0 for h in range(24)}
+    merged = cm.merge_meter_hours(stored, {}, {date(2026, 12, 6): 99.0, date(2026, 12, 7): 21.0})
+
+    assert merged[_at(cm, 2026, 12, 6, 23)] == 1.0  # stored hours win over daily
+    assert merged[_at(cm, 2026, 12, 7, 23)] == 21.0
+
+
+def test_merge_portal_hours_replace_a_daily_figure(coordinator_module):
+    cm = coordinator_module
+    stored = {_at(cm, 2026, 12, 7, 23): 21.0}
+    portal = {_at(cm, 2026, 12, 7, h): 0.5 for h in range(20)}  # 20:00-23:00 not yet
+
+    merged = cm.merge_meter_hours(stored, portal, {date(2026, 12, 7): 21.0})
+
+    assert merged[_at(cm, 2026, 12, 7, 23)] == 0.0
+    assert sum(v for h, v in merged.items() if h.date() == date(2026, 12, 7)) == 10.0
+
+
+def test_merge_portal_hours_win_over_stored_hours(coordinator_module):
+    cm = coordinator_module
+    stored = {_at(cm, 2026, 12, 8, h): 1.0 for h in range(24)}
+    portal = {_at(cm, 2026, 12, 8, 5): 2.0}
+
+    merged = cm.merge_meter_hours(stored, portal, {})
+
+    assert merged[_at(cm, 2026, 12, 8, 5)] == 2.0
+    assert merged[_at(cm, 2026, 12, 8, 6)] == 1.0
+
+
+@pytest.fixture
+def recorder(coordinator_module, monkeypatch):
+    """A fake recorder for _async_merge_statistics; returns what was written."""
+    state = {"rows": [], "last": {}, "added": []}
+
+    async def job(func, *args):
+        return {"s": state["rows"]} if func is coordinator_module.statistics_during_period else state["last"]
+
+    monkeypatch.setattr(
+        coordinator_module, "get_instance", lambda hass: SimpleNamespace(async_add_executor_job=job)
+    )
+    monkeypatch.setattr(
+        coordinator_module,
+        "async_add_external_statistics",
+        lambda hass, meta, stats: state["added"].extend(stats),
+    )
+    monkeypatch.setattr(coordinator_module, "StatisticData", lambda **kw: kw)
+    return state
+
+
+def _row(coordinator_module, hour, state, total):
+    return {"start": hour.timestamp(), "state": state, "sum": total}
+
+
+async def test_hourly_arriving_late_rewrites_the_day_and_later_sums(
+    coordinator_module, fresh_data, bill, recorder
+):
+    """A daily 23:00 value is replaced by hours, and every later sum moves with it."""
+    cm = coordinator_module
+    coord = make_coordinator(cm, fresh_data, bill)
+    start = _at(cm, 2026, 12, 7)
+    recorder["rows"] = [
+        _row(cm, _at(cm, 2026, 12, 7, 23), 21.0, 121.0),  # filled from the app
+        _row(cm, _at(cm, 2026, 12, 8, 0), 1.0, 122.0),
+    ]
+    portal = {_at(cm, 2026, 12, 7, h): 1.0 for h in range(24)}  # 24 kWh, not 21
+
+    await cm.MyTNBCoordinator._async_merge_statistics(
+        coord, "s", "S", "kWh", start, portal, {date(2026, 12, 7): 21.0}
+    )
+
+    written = {r["start"]: (r["state"], r["sum"]) for r in recorder["added"]}
+    assert written[_at(cm, 2026, 12, 7, 0)] == (1.0, 101.0)  # base 121 - 21 = 100
+    assert written[_at(cm, 2026, 12, 7, 23)] == (1.0, 124.0)
+    assert written[_at(cm, 2026, 12, 8, 0)] == (1.0, 125.0)
+
+
+async def test_nothing_rewritten_when_nothing_changed(
+    coordinator_module, fresh_data, bill, recorder
+):
+    cm = coordinator_module
+    coord = make_coordinator(cm, fresh_data, bill)
+    recorder["rows"] = [_row(cm, _at(cm, 2026, 12, 7, h), 1.0, 101.0 + h) for h in range(24)]
+    portal = {_at(cm, 2026, 12, 7, h): 1.0 for h in range(24)}
+
+    await cm.MyTNBCoordinator._async_merge_statistics(
+        coord, "s", "S", "kWh", _at(cm, 2026, 12, 7), portal, {}
+    )
+
+    assert recorder["added"] == []

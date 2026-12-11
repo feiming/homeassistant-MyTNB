@@ -33,7 +33,7 @@ def meter_device_info(coordinator: MyTNBCoordinator) -> DeviceInfo:
     account's name and details, and that account's sensors join it, so one
     account is one device.
     """
-    meter_id = str(coordinator.client.sdpudcid)
+    meter_id = coordinator.meter_id
     account = coordinator.meter_account()
     if account is None:
         return DeviceInfo(
@@ -60,7 +60,7 @@ class MyTNBEntity(CoordinatorEntity[MyTNBCoordinator]):
         """Initialize the entity."""
         super().__init__(coordinator)
         self.entity_description = description
-        self._attr_unique_id = f"{coordinator.client.sdpudcid}_{description.key}"
+        self._attr_unique_id = f"{coordinator.meter_id}_{description.key}"
         self._attr_device_info = meter_device_info(coordinator)
 
 

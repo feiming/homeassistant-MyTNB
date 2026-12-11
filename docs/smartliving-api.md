@@ -181,12 +181,28 @@ fails:
 
 - The warning in the log includes TNB's own error text, on every failed poll
   (Home Assistant itself logs only the first of a run of failures).
-- The smart meter sensors keep their last values and the account sensors keep
-  updating from the app's API. Only if the app's API fails too do the sensors
-  go unavailable.
+- The account sensors keep updating from the app's API, and the smart meter
+  sensors carry on with the app's daily figures for the days after the
+  portal's last data: *Latest usage* / *Latest cost* show the latest day's
+  total, and their `resolution` attribute says `daily` instead of `hourly`.
+  Only if the app's API fails too do the sensors go unavailable.
 - The next poll is an hour later (`RETRY_AFTER_FAILURE` in `const.py`), not a
-  whole update interval. The hours missed are filled in once the portal is
-  back, since every poll fetches the last 30 days.
+  whole update interval.
+
+### Statistics: hourly first, daily as a fallback
+
+The smart meter's statistics (`mytnb:usage_<meter>`, `mytnb:cost_<meter>`,
+used by the Energy dashboard) are rewritten for the last 30 days on every
+poll, with the running sums redone, in this order of priority:
+
+1. The portal's hourly data.
+2. What's already stored.
+3. The app's daily figure, only for a day with no hourly data at all that
+   ended at least 3 days ago (`DAILY_FALLBACK_AFTER`); until then the portal
+   may still send its hours. It goes in as one value at 23:00.
+
+So when the portal comes back, its hours replace the daily values for the days
+it has, within its 30-day window.
 
 ## Account details from the app's API
 

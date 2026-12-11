@@ -432,10 +432,16 @@ class MyTNBSensor(MyTNBEntity, SensorEntity):
         """Expose how fresh the underlying (lagged) data is."""
         if self.entity_description.points_fn is None:
             return {}
-        points = self.entity_description.points_fn(self.coordinator.data)
+        data = self.coordinator.data
+        points = self.entity_description.points_fn(data)
         if not points:
             return {}
-        return {"data_as_of": points[-1].start.isoformat()}
+        # "daily" while the portal is down and the app's daily figures fill in.
+        daily = data.daily_from is not None and points[-1].start >= data.daily_from
+        return {
+            "data_as_of": points[-1].start.isoformat(),
+            "resolution": "daily" if daily else "hourly",
+        }
 
 
 class MyTNBAccountSensor(MyTNBAccountEntity, SensorEntity):
