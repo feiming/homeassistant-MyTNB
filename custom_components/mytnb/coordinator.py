@@ -349,6 +349,20 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         accounts: dict[str, AccountData] = self.data.accounts if self.data is not None else {}
         return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
 
+    def device_ids_in_use(self) -> set[str] | None:
+        """The device identifiers (meter id, CA numbers) that still get data.
+
+        None while the accounts aren't known yet, when no device can safely
+        be called unused. The smart meter's account has no device of its own:
+        its sensors belong to the meter's device.
+        """
+        if self.data is None:
+            return None
+        meter = self.meter_account()
+        return {self.meter_id} | {
+            ca for ca in self.data.accounts if meter is None or ca != meter.ca_number
+        }
+
     async def _async_insert_account_statistics(
         self, account: AccountData, accounts: dict[str, AccountData], now: datetime
     ) -> None:

@@ -88,9 +88,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
         )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    _async_remove_none_meter_device(hass, entry)
     _async_remove_merged_account_device(hass, entry, coordinator)
     _async_remove_unselected_accounts(hass, entry, coordinator)
     return True
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: MyTNBConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Let the user delete a device that no longer gets data.
+
+    Devices of the smart meter and of the tracked accounts are refused:
+    deleting them would only bring them back at the next reload.
+    """
+    coordinator: MyTNBCoordinator | None = getattr(entry, "runtime_data", None)
+    in_use = coordinator.device_ids_in_use() if coordinator is not None else None
+    if in_use is None:
+        return False
+    return not any(domain == DOMAIN and key in in_use for domain, key in device.identifiers)
+
+
+def _async_remove_none_meter_device(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:
+    """Remove the device 1.3.0-beta.3 made for meter id "None".
+
+    When Home Assistant started while the smart meter portal was down, that
+    beta created a duplicate set of smart meter sensors under a device whose
+    identifier was the string "None". They never get data.
+    """
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    for device in dr.async_entries_for_config_entry(devices, entry.entry_id):
+        if (DOMAIN, "None") not in device.identifiers:
+            continue
+        for entity in er.async_entries_for_device(
+            entities, device.id, include_disabled_entities=True
+        ):
+            entities.async_remove(entity.entity_id)
+        devices.async_remove_device(device.id)
 
 
 def _async_remove_merged_account_device(

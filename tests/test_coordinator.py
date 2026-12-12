@@ -912,3 +912,29 @@ async def test_nothing_rewritten_when_nothing_changed(
     )
 
     assert recorder["added"] == []
+
+
+# --- which devices are still in use -------------------------------------------
+
+
+def test_device_ids_unknown_before_first_update(coordinator):
+    assert coordinator.device_ids_in_use() is None
+
+
+def test_device_ids_in_use(with_mobile, coordinator_module):
+    meter = make_account(coordinator_module, "210000000001")
+    other = make_account(coordinator_module, "210000000002", smart=False)
+    with_mobile.data = coordinator_module.SmartMeterData(
+        usage=[], cost=[], accounts={meter.ca_number: meter, other.ca_number: other}
+    )
+
+    # The meter's device and the other account's; the meter's own account has
+    # no device (its sensors are on the meter's), and "None" is never in use.
+    assert with_mobile.device_ids_in_use() == {"40000000000020022594", "210000000002"}
+
+
+def test_device_ids_in_use_while_portal_down(with_mobile, coordinator_module):
+    with_mobile.client.sdpudcid = None
+    with_mobile.data = coordinator_module.SmartMeterData(usage=[], cost=[])
+
+    assert with_mobile.device_ids_in_use() == {"40000000000020022594"}
