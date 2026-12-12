@@ -1,12 +1,15 @@
 # MyTNB for Home Assistant
 
 Custom integration for [Tenaga Nasional Berhad](https://www.mytnb.com.my/) smart meters.
-It logs into the myTNB portal, reads 30-minute usage and daily cost data from the
-smartliving dashboard, and feeds it into Home Assistant.
+Sign in with your myTNB email and password (no smart meter URL needed). It reads
+hourly usage and daily cost from the smartliving dashboard, the latest bill,
+and every electricity account on your login from the myTNB app's API, and feeds
+them into Home Assistant.
 
 ## Features
 
-- **Sensors**: latest usage (kWh), latest cost (MYR), month-to-date usage and cost.
+- **Smart meter sensors**: latest usage (kWh, the latest published hour),
+  latest cost (MYR, the latest day), month-to-date usage and cost.
 - **Latest bill**: the most recent bill PDF is downloaded on a schedule you
   choose (monthly, on the 1st by default; see [Options](#options)), read, and
   discarded (nothing is stored). This is optional and can be
@@ -32,6 +35,40 @@ smartliving dashboard, and feeds it into Home Assistant.
   statistics (`mytnb:usage_<meter>` / `mytnb:cost_<meter>`), correctly backdated —
   TNB publishes data roughly two days late, and the statistics are recorded at
   the time the energy was actually used.
+- **Every account on the login** (new in 1.3.0), from the myTNB app's API: each
+  electricity account (CA) gets a device named after the account
+  (e.g. **MyTNB Home**), with these sensors. The smart meter's own account
+  shares one device with the smart meter and bill sensors above:
+
+  | Sensor | Unit | Notes |
+  | --- | --- | --- |
+  | Current cycle usage | kWh | Usage so far this billing period. Attributes: period, rate category. |
+  | Current cycle cost | MYR | Charges so far this billing period. |
+  | Projected bill cost | MYR | TNB's estimate for the whole period. |
+  | Latest daily usage | kWh | The most recent day TNB has published (whole kWh). Attributes: date, last 30 days (for the cards). |
+  | Latest daily cost | MYR | Same day as above. |
+  | Latest daily peak usage | kWh | ToU accounts only. |
+  | Latest daily off-peak usage | kWh | ToU accounts only. |
+  | Amount due | MYR | Negative means credit. Attributes: bill date, due date, current / outstanding charges, rounding, recent bills and payments. |
+  | Bill due date | date | |
+  | Last billed month usage | kWh | Attributes: month, cost, last 6 months (for the cards). |
+  | Usage trend | % | Against the last bill period, as shown in the app. |
+  | Daily average usage | kWh | Average of the recent published days (this cycle's, where TNB marks them). Attributes: mean, median, P90, weekday vs weekend, per-weekday profile. |
+  | Effective tariff rate | sen/kWh | Cost ÷ usage this cycle. |
+  | Peak load share | % | ToU accounts only: share of usage at peak times. |
+  | Estimated CO2 | kg | Usage this cycle × 0.785 kg/kWh (Peninsular grid estimate). |
+  | Recommended energy budget | MYR | TNB's recommendation. |
+  | Consumption spike days | days | Days well above your usual usage. Attributes: which days. |
+  | Account status | | Supply status, e.g. *Available*. |
+
+  These update with each poll. The app's API only has daily usage, so hourly
+  usage still comes from the portal. Accounts on a Time of Use (ToU) tariff
+  also get Peak / Off-Peak statistics (`mytnb:usage_peak_<ca>`,
+  `mytnb:usage_offpeak_<ca>`, and the same for cost). Accounts without the
+  hourly smart meter data get daily `mytnb:usage_<ca>` / `mytnb:cost_<ca>`
+  statistics. An account added to your login later appears after reloading
+  the integration.
+- **Lovelace cards** (optional): see [Cards](#cards).
 - **Reauthentication flow**: if your password changes, Home Assistant prompts for
   the new one instead of failing silently.
 
@@ -58,15 +95,17 @@ Then add the **Tenaga Nasional** integration via *Settings → Devices & Service
 
 ## Configuration
 
-You will need:
+You only need your myTNB **email** and **password**.
 
-- Your myTNB **email** and **password**.
-- The **smart meter URL**: log into <https://myaccount.mytnb.com.my>, go to your
-  account list, and look for **View Energy Usage** on the account with **Account
-  Type: Smart Meter**. Copy the full URL — it contains
-  `/AccountManagement/SmartMeter/Index/TRIL?caNo=...`.
+Since 1.3.0 you no longer need to copy the smart meter URL: the integration
+finds it on your account dashboard (the **View Energy Usage** link) and finds
+every electricity account on the login. Existing setups keep working as they
+are; there is nothing to change after upgrading.
 
-  <img src="docs/images/account-details-smart-meter.png" width="350" alt="myTNB account card with the View Energy Usage link highlighted">
+If the login has more than one electricity account, setup asks which ones to
+add (all are ticked to start with). You can change this later under
+[Options](#options); unticking an account removes its sensors. With every
+account ticked, an account added to the login later is picked up too.
 
 The account must have a TNB **smart meter**; setup reports "MyTNB lists no smart
 meter for this account" otherwise.
@@ -86,7 +125,8 @@ After setup, **Settings → Devices & services → Tenaga Nasional → Configure
 | Polling interval (hours) | 6 | How often smart meter usage and cost are fetched. |
 | Fetch latest bill | on | Turn off to stop downloading bills; the bill sensors are removed. |
 | Bill check day of the month | 1 | From this day, checks daily until the new bill (dated up to 7 days before it) is in, then waits for next month. Days past a month's end (e.g. 31) fall on its last day. |
-| Bill check time | 09:00 | Malaysia time. Skipped during TNB's nightly maintenance (23:25–00:35). |
+| Bill check time | 09:00 | Malaysia time. Skipped during TNB's nightly maintenance (23:25–01:00). |
+| Accounts | all | Shown when the login has more than one electricity account. |
 
 The bill is also fetched once when Home Assistant starts. A bill is recognised
 by its bill date, so the same bill isn't fetched again and a late bill is still
@@ -124,6 +164,23 @@ Once configured, hourly usage shows up alongside your other energy sources:
 <img src="docs/images/energy-dashboard-electricity.png" width="800" alt="Energy dashboard Electricity tab showing MyTNB usage bars">
 <img src="docs/images/energy-dashboard-summary.png" width="800" alt="Energy dashboard Summary tab showing grid and solar totals">
 
+## Cards
+
+Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
+(adapted from [sumanwhite666/homeassistant-MyTNB](https://github.com/sumanwhite666/homeassistant-MyTNB)):
+
+- `custom:mytnb-energy-card`: overview with daily and monthly charts, spikes,
+  statistics and recent bills.
+- `custom:mytnb-tou-daily-card`: daily Peak vs Off-Peak usage (ToU accounts).
+- `custom:mytnb-tou-vs-general-card`: the last months' cost on ToU vs the
+  General tariff.
+
+Copy the files to `/config/www/`, add each as a **JavaScript module** resource
+(`/local/mytnb-energy-card.js`, …) in *Settings → Dashboards → ⋮ → Resources*,
+then see [`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
+`entity_prefix` is the account device's sensor prefix, e.g.
+`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`.
+
 ## How it works (and why it looks odd)
 
 The TNB portal has no public API, so the integration replays the browser flow:
@@ -136,11 +193,18 @@ login → SSO handler → smart meter page → smartliving dashboard → commodi
 - Fresh sessions take a few seconds to propagate on TNB's side, so login-redirect
   responses are retried before the session is considered expired.
 
+[`docs/smartliving-api.md`](docs/smartliving-api.md) walks through each request.
+
 The bill comes from the myaccount dashboard instead: its "View Bill" button
 carries an encrypted account token, which `InitProtectID` exchanges for the
 `billingNo` that `PrintPDF2` serves the PDF for. A failed bill download only
 logs a warning and keeps the previous bill's values; smart meter data is
 unaffected.
+
+The account details come from the myTNB app's API, which takes requests
+encrypted the way the app does (AES-256, with the key wrapped by the RSA public
+key built into the app). It only supplements the portal: if it fails, the
+previous account details are kept and the smart meter data is unaffected.
 
 ## Development
 

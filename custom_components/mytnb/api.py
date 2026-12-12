@@ -27,7 +27,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from typing import Any
@@ -52,9 +52,12 @@ _USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 # The smartliving WAF rejects requests without a browser-like header set.
+# Since December 2026 smartliving also answers every page with HTTP 500
+# ("An Error Has Occurred") when Accept-Language is missing.
 _HTML_HEADERS = {
     "Host": "smartliving.myaccount.mytnb.com.my",
     "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Language": "en-GB,en;q=0.9",
     "DNT": "1",
     "Connection": "keep-alive",
     "User-Agent": _USER_AGENT,
@@ -73,6 +76,8 @@ _BILL_TOKEN_RE = re.compile(r"PrintPDF\(\s*'([0-9A-Fa-f]+)'\s*\)")
 # is still propagating don't carry it, so a dashboard that has this but no
 # sdpudcid means the account has no smart meter.
 _ACCOUNT_MARKER_RE = re.compile(r'"billcyclesurn":"/billcycle\?[^"]*accountnumber=')
+# The smartliving dashboard names the meter's 12-digit Contract Account (CA).
+_ACCOUNT_NUMBER_RE = re.compile(r"accountnumber=(\d{12})\b")
 _POINT_DATETIME_FORMAT = "%Y-%m-%d %H:%M"
 _REQUEST_DATE_FORMAT = "%Y-%m-%d+00:00"
 
@@ -91,13 +96,20 @@ _REDIRECT_BACKOFF_BASE = 2.0
 # After the retries above, wait this long before logging in again and
 # retrying just the rejected metrics: TNB's bad stretches can last minutes,
 # outlasting the retries (issue #6). The poll stays in progress meanwhile.
-_RELOGIN_DELAY = 600.0
+# The whole poll must finish within Home Assistant's 300 s setup timeout,
+# or the first refresh is cancelled and the entry is not retried. A poll
+# spends up to ~110 s besides this wait (retries before and after it, the
+# bill and the mobile API), so the wait is kept to 120 s; a stretch that
+# outlasts it is picked up by the next poll.
+_RELOGIN_DELAY = 120.0
 
 # A session this recent (seconds since login) is reused for the bill instead
 # of logging in again: a poll fetching the bill right after the smart meter.
 _SESSION_REUSE_SECONDS = 300
 
-# (metric, granularity). Cost does not support sub-daily granularity.
+# (metric, granularity). Hourly, as Home Assistant's statistics are hourly.
+# The meter records 30-minute intervals (MIN30, which sum exactly to HOUR);
+# nothing finer exists. Cost does not support sub-daily granularity.
 _METRICS: tuple[tuple[str, str | None], ...] = (("usage", "HOUR"), ("cost", None))
 
 
@@ -107,11 +119,12 @@ def _redirect_backoff(attempt: int) -> float:
 
 # TNB takes the portal down for scheduled maintenance from 23:30 to 00:30
 # Malaysia time every night and rejects sessions meanwhile (issue #2), so
-# callers should avoid fetching inside this window. It is padded by five
-# minutes each side so a fetch neither runs into the start nor hits the
-# portal the instant it comes back.
+# callers should avoid fetching inside this window. It starts five minutes
+# early so a fetch doesn't run into it, and ends half an hour late: the
+# portal can still fail for a while after 00:30 (a poll at 00:36 got
+# HTTP 500s).
 MAINTENANCE_WINDOW_START = time(23, 25)
-MAINTENANCE_WINDOW_END = time(0, 35)
+MAINTENANCE_WINDOW_END = time(1, 0)
 
 
 # Account dashboard paths, joined to _ACCOUNT_BASE at request time.
@@ -189,6 +202,11 @@ class SmartMeterData:
     usage: list[EnergyPoint]
     cost: list[EnergyPoint]
     bill: BillData | None = None
+    # mobile_api.AccountData by CA number, filled in by the coordinator.
+    accounts: dict[str, Any] = field(default_factory=dict)
+    # While the portal is down, usage and cost continue with one point per
+    # day from the app's API; this is where those daily points start.
+    daily_from: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,7 +314,20 @@ def parse_bill_pdf(pdf: bytes) -> BillData:
         pages = [page.extract_text() or "" for page in reader.pages]
     except Exception as err:  # pypdf raises a variety of errors on bad input
         raise MyTNBError(f"Could not read bill PDF: {err}") from err
-    return parse_bill_text(pages)
+    bill = parse_bill_text(pages)
+    if bill == BillData():
+        # A PDF that isn't a bill, or a layout the patterns don't know. Don't
+        # let it replace a good bill with an empty one.
+        _LOGGER.debug(
+            "Unrecognised bill PDF (%d pages); page 1 text starts: %r",
+            len(pages),
+            (pages[0] if pages else "")[:500],
+        )
+        raise MyTNBError(
+            f"Nothing recognised in the bill PDF ({len(pages)} pages, "
+            f"{sum(len(p) for p in pages)} characters of text)"
+        )
+    return bill
 
 
 def maintenance_window_end(now: datetime) -> datetime | None:
@@ -360,6 +391,25 @@ def _safe_error(err: Exception) -> str:
     return _URL_QUERY_RE.sub(r"\1", str(err))
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+_HIDDEN_RE = re.compile(r"(?is)<(script|style|head)\b.*?</\1>")
+_PAGE_ERROR_MAX = 300
+
+
+def page_error_text(html: str) -> str:
+    """The visible text of an error page, collapsed and shortened for a log line.
+
+    The smartliving portal answers failures with an HTML page whose text
+    ("An Error Has Occurred. ...") is the only hint at what went wrong.
+    """
+    text = " ".join(_TAG_RE.sub(" ", _HIDDEN_RE.sub(" ", html)).replace("&nbsp;", " ").split())
+    if not text:
+        return "(empty page)"
+    if len(text) > _PAGE_ERROR_MAX:
+        text = text[: _PAGE_ERROR_MAX - 1] + "…"
+    return text
+
+
 def _is_login_url(url: Any) -> bool:
     return "login" in str(getattr(url, "path", "")).lower()
 
@@ -375,18 +425,31 @@ class MyTNBClient:
         session: aiohttp.ClientSession,
         username: str,
         password: str,
-        smartmeter_url: str,
+        smartmeter_url: str | None = None,
     ) -> None:
-        """Initialize the client. Raises MyTNBError on a malformed URL."""
+        """Initialize the client. Raises MyTNBError on a malformed URL.
+
+        Without a smartmeter URL, the first login finds it on the account
+        dashboard (its "View Energy Usage" link); see smartmeter_url.
+        """
         self._session = session
         self._username = username
         self._password = password
-        self._smartmeter_path = extract_smartmeter_path(smartmeter_url)
+        self._smartmeter_path = extract_smartmeter_path(smartmeter_url) if smartmeter_url else None
         self._auth_lock = asyncio.Lock()
         self.sdpudcid: str | None = None
+        # The meter's CA number, when smartliving names it.
+        self.account_number: str | None = None
         # For diagnostics only: which login this is and when it happened.
         self._login_count = 0
         self._login_at: float | None = None
+
+    @property
+    def smartmeter_url(self) -> str | None:
+        """The smartmeter page in use: given, or found at login."""
+        if self._smartmeter_path is None:
+            return None
+        return f"https://myaccount.mytnb.com.my{self._smartmeter_path}"
 
     def _session_state(self) -> str:
         """Login number, session age and cookie names held, for diagnostics."""
@@ -571,6 +634,9 @@ class MyTNBClient:
                 if response.status != 200:
                     raise MyTNBAuthError(f"SSO handler rejected login with status {response.status}")
 
+            if self._smartmeter_path is None:
+                self._smartmeter_path = await self._discover_smartmeter_path()
+
             async with self._session.get(f"{_ACCOUNT_BASE}{self._smartmeter_path}") as response:
                 _LOGGER.debug(
                     "Login #%d: smartmeter page: %s",
@@ -596,6 +662,29 @@ class MyTNBClient:
             "Login flow completed; sdpudcid=%s; %s", self.sdpudcid, self._session_state()
         )
 
+    async def _discover_smartmeter_path(self) -> str:
+        """Find the smartmeter page link on the account dashboard.
+
+        Its caNo is an encrypted token, not the CA number, so it can't be
+        built from what the mobile API returns; the dashboard links to it.
+        """
+        async with self._session.get(f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}") as response:
+            if response.status in (401, 403) or "SessionExpired" in response.url.path:
+                raise MyTNBAuthError(
+                    f"Account dashboard rejected (status {response.status}, {response.url.path})"
+                )
+            response.raise_for_status()
+            html = await response.text()
+        paths = list(dict.fromkeys(_SMARTMETER_PATH_RE.findall(html)))
+        if not paths:
+            raise MyTNBNoSmartMeterError(
+                "Logged in, but the account dashboard links to no smart meter"
+            )
+        if len(paths) > 1:
+            _LOGGER.debug("%d smart meters on the account dashboard; using the first", len(paths))
+        # The link is HTML: undo the &amp; escaping of its query string.
+        return paths[0].replace("&amp;", "&")
+
     async def _fetch_sdpudcid(self) -> str:
         """Load the smartliving dashboard and extract the meter id."""
         account_page = False
@@ -618,8 +707,16 @@ class MyTNBClient:
                                 f"Dashboard request rejected with status {response.status}"
                             )
                         text = ""
+                    elif response.status >= 400:
+                        # Keep TNB's own error text: it says whether the
+                        # portal itself is down, which the status alone doesn't.
+                        message = page_error_text(await response.text(errors="replace"))
+                        _LOGGER.debug("MyTNB dashboard failed: %s; %s", trace, self._session_state())
+                        raise MyTNBConnectionError(
+                            f"Smart meter portal returned HTTP {response.status} "
+                            f"({response.reason}): {message}"
+                        )
                     else:
-                        response.raise_for_status()
                         text = await response.text()
             except aiohttp.TooManyRedirects as err:
                 # A login redirect loop happens both for dead sessions and
@@ -630,6 +727,8 @@ class MyTNBClient:
                 raise MyTNBConnectionError(f"Dashboard request failed: {_safe_error(err)}") from err
 
             if match := _SDPUDCID_RE.search(text):
+                if number := _ACCOUNT_NUMBER_RE.search(text):
+                    self.account_number = number.group(1)
                 return match.group(1)
 
             account_page = bool(_ACCOUNT_MARKER_RE.search(text))

@@ -1,3 +1,3 @@
 .env
 **/__pycache__/
-bills/
+.pytest_cache/

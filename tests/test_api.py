@@ -66,6 +66,34 @@ async def test_dashboard_never_propagates_raises_auth_error(client, fake_tnb):
     assert not isinstance(exc_info.value, api.MyTNBCredentialsError)
 
 
+# What the smartliving portal served for every page during a December 2026 outage.
+PORTAL_ERROR_PAGE = """<!DOCTYPE html><html><head><title>Energy Engage</title>
+<script type="text/javascript">var x = 1;</script></head>
+<body><div id="header">Energy Engage &nbsp;</div>
+<h1>An Error Has Occurred.</h1>
+<p>We're sorry, but an error has been encountered. If you continue to encounter
+this problem, please contact your utility.</p></body></html>"""
+
+
+async def test_portal_error_page_text_is_in_the_error(client, fake_tnb):
+    """A 500 from the portal is a connection error that carries TNB's message."""
+    fake_tnb.dashboard_status = 500
+    fake_tnb.dashboard_bodies = [PORTAL_ERROR_PAGE]
+    with pytest.raises(api.MyTNBConnectionError) as exc_info:
+        await client.async_authenticate()
+    message = str(exc_info.value)
+    assert "HTTP 500" in message
+    assert "An Error Has Occurred. We're sorry, but an error has been encountered." in message
+    assert "var x" not in message
+
+
+def test_page_error_text_is_short_and_plain():
+    assert api.page_error_text("") == "(empty page)"
+    assert api.page_error_text("<p>a&nbsp;\n  b</p>") == "a b"
+    long = api.page_error_text("<p>" + "x" * 1000 + "</p>")
+    assert len(long) == 300 and long.endswith("…")
+
+
 NO_METER_DASHBOARD = (
     '<script>var x = {"billcyclesurn":"/billcycle?orgname=TNB&accountnumber=123",'
     '"commodities":[]};</script>'
@@ -124,6 +152,9 @@ async def test_get_data_cold_start_logs_in_and_parses(client, fake_tnb):
     assert data.cost[0].value == 26.42
     # each timeseries request must have been armed by a commodity page visit
     assert fake_tnb.commodity_visits == ["usage", "cost"]
+    # Usage hourly; cost is daily only.
+    granularity = {q["metric"]: q.get("granularity") for q in fake_tnb.timeseries_queries}
+    assert granularity == {"usage": "HOUR", "cost": None}
 
 
 async def test_timeseries_redirect_json_is_retried(client, fake_tnb):
@@ -362,10 +393,10 @@ def test_extract_smartmeter_path():
     ("now", "expected_end"),
     [
         ((2026, 7, 15, 23, 24), None),
-        ((2026, 7, 15, 23, 25), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 15), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 34), (2026, 7, 16, 0, 35)),
-        ((2026, 7, 16, 0, 35), None),
+        ((2026, 7, 15, 23, 25), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 0, 15), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 0, 59), (2026, 7, 16, 1, 0)),
+        ((2026, 7, 16, 1, 0), None),
         ((2026, 7, 16, 12, 0), None),
     ],
 )
@@ -379,7 +410,7 @@ def test_maintenance_window_uses_malaysia_time():
     """A UTC timestamp is judged by its Malaysia-time clock, not its own."""
     # 16:15 UTC is 00:15 the next day in Malaysia.
     end = api.maintenance_window_end(datetime(2026, 7, 15, 16, 15, tzinfo=ZoneInfo("UTC")))
-    assert end == datetime(2026, 7, 16, 0, 35, tzinfo=api.TIMEZONE)
+    assert end == datetime(2026, 7, 16, 1, 0, tzinfo=api.TIMEZONE)
 
 
 # --------------------------------------------------------------------------- #
@@ -429,6 +460,14 @@ def test_parse_bill_expiry_falls_back_to_summary_box():
 def test_parse_bill_pdf_rejects_garbage():
     with pytest.raises(api.MyTNBError):
         api.parse_bill_pdf(b"%PDF-1.4 not really a pdf")
+
+
+def test_parse_bill_pdf_rejects_pdf_with_nothing_recognised(monkeypatch):
+    """A readable PDF without any bill values raises instead of giving an empty bill,
+    so the coordinator keeps the previous bill and retries."""
+    monkeypatch.setattr(api, "parse_bill_text", lambda pages: api.BillData())
+    with pytest.raises(api.MyTNBError, match="Nothing recognised"):
+        api.parse_bill_pdf(BILL_PDF)
 
 
 def test_bill_meter_lookup():
@@ -485,3 +524,64 @@ async def test_get_bill_empty_billing_no_raises(client, fake_tnb):
     with pytest.raises(api.MyTNBConnectionError):
         await client.async_get_bill()
     assert fake_tnb.pdf_query_strings == []
+
+
+SMARTMETER_LINK_PAGE = (
+    '<h6><a target="_blank" '
+    'href="/AccountManagement/SmartMeter/Index/TRIL?caNo=EnCrYpTeD%2Btoken">'
+    "View Energy Usage</a></h6>"
+)
+
+
+@pytest.fixture
+def discovering_client(client, session):
+    """A client given no smartmeter URL (endpoints already point at the fake)."""
+    return api.MyTNBClient(session, "user@example.com", "secret")
+
+
+async def test_smartmeter_url_found_on_account_dashboard(discovering_client, fake_tnb):
+    fake_tnb.account_dashboard_bodies = [SMARTMETER_LINK_PAGE]
+
+    assert await discovering_client.async_authenticate() == SDPUDCID
+    assert discovering_client.smartmeter_url == (
+        "https://myaccount.mytnb.com.my/AccountManagement/SmartMeter/Index/TRIL"
+        "?caNo=EnCrYpTeD%2Btoken"
+    )
+
+    # Found once: later logins go straight to the smartmeter page.
+    fake_tnb.account_dashboard_bodies = ["<html>no link</html>"]
+    await discovering_client.async_authenticate()
+
+
+async def test_no_smartmeter_link_means_no_smart_meter(discovering_client, fake_tnb):
+    fake_tnb.account_dashboard_bodies = ["<html>account without a smart meter</html>"]
+    with pytest.raises(api.MyTNBNoSmartMeterError):
+        await discovering_client.async_authenticate()
+
+
+async def test_meter_account_number_read_from_dashboard(client, fake_tnb):
+    fake_tnb.dashboard_bodies = [
+        DASHBOARD_PAGE
+        + '<script>{"billcyclesurn":"/billcycle?x=1&accountnumber=210000000001"}</script>'
+    ]
+    await client.async_authenticate()
+    assert client.account_number == "210000000001"
+
+
+async def test_meter_account_number_unknown_without_it(client):
+    await client.async_authenticate()
+    assert client.account_number is None
+
+
+def test_worst_case_waits_fit_home_assistant_setup_timeout():
+    """A first refresh still running after 300 s is cancelled and not retried.
+
+    Worst case: usage is rejected through every backoff, the relogin wait,
+    then every backoff again. That leaves well over 100 s for the requests
+    themselves, the bill and the mobile API.
+    """
+    from conftest import REAL_REDIRECT_BACKOFF_BASE, REAL_RELOGIN_DELAY
+
+    backoffs = sum(REAL_REDIRECT_BACKOFF_BASE * 2**a for a in range(api._REDIRECT_RETRIES - 1))
+    assert backoffs == 30  # 2 + 4 + 8 + 16
+    assert REAL_RELOGIN_DELAY + 2 * backoffs <= 190
