@@ -70,7 +70,9 @@ The page embeds:
   number the myTNB app uses.
 
 The smartliving firewall rejects requests without browser-like headers (`Host`,
-`Accept`, `Accept-Encoding`, `User-Agent`). A session can take a few seconds to
+`Accept`, `Accept-Encoding`, `Accept-Language`, `User-Agent`). Since 11 December
+2026 a request without `Accept-Language` gets HTTP 500 with an "An Error Has
+Occurred" page, on every smartliving page. A session can take a few seconds to
 take effect after login, and until then this page may come back without the
 meter id, so the integration retries it before giving up.
 
@@ -174,10 +176,9 @@ The window is set in `api.py` (`MAINTENANCE_WINDOW_START` and
 
 ## Outages
 
-The portal can also be down outside the window, for hours: in December 2026
-every page, the dashboard included, answered HTTP 500 with an "An Error Has
-Occurred" page while login and the app's API kept working. When the portal
-fails:
+The portal can also fail outside the window while login and the app's API
+keep working. (The HTTP 500s from 11 December 2026 looked like an outage but
+were the missing `Accept-Language` header above.) When the portal fails:
 
 - The warning in the log includes TNB's own error text, on every failed poll
   (Home Assistant itself logs only the first of a run of failures).
