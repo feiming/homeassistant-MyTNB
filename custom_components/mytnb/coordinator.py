@@ -29,6 +29,7 @@ from .api import (
     TIMEZONE,
     BillData,
     EnergyPoint,
+    MeterData,
     MyTNBAuthError,
     MyTNBConnectionError,
     MyTNBClient,
@@ -130,7 +131,9 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         self.update_interval = self._poll_interval
 
         try:
-            data = await self.client.async_get_data(now - FETCH_WINDOW, now + timedelta(days=1))
+            data = await self.client.async_get_data(
+                now - FETCH_WINDOW, now + timedelta(days=1), self.selected_accounts
+            )
         except MyTNBCredentialsError as err:
             # ConfigEntryAuthFailed stops polling for good until the user
             # reauthenticates, so don't let one odd login page do that.
@@ -154,7 +157,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         data.accounts, _ = await self._async_fetch_accounts()
         await self._async_import_meter_statistics(data, now)
         for account in data.accounts.values():
-            await self._async_insert_account_statistics(account, data.accounts, now)
+            await self._async_insert_account_statistics(account, data.accounts, now, data)
         if self.bill_due(now):
             await self._async_fetch_bill(now)
         data.bill = self.bill
@@ -193,25 +196,63 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if not fetched:
             raise UpdateFailed(summary) from err
 
-        data = SmartMeterData(usage=[], cost=[], accounts=accounts)
-        if (previous := self.data) is not None:
+        previous = self.data
+        data = SmartMeterData(
+            usage=[],
+            cost=[],
+            accounts=accounts,
+            scoped=previous.scoped if previous is not None else False,
+        )
+        if previous is not None:
             # Only the portal's own points: daily ones are rebuilt below.
             data.usage = _portal_points(previous.usage, previous.daily_from)
             data.cost = _portal_points(previous.cost, previous.daily_from)
+            if previous.scoped:
+                data.meters = {
+                    ca: MeterData(
+                        ca_number=meter.ca_number,
+                        sdpudcid=meter.sdpudcid,
+                        usage=_portal_points(meter.usage, meter.daily_from),
+                        cost=_portal_points(meter.cost, meter.daily_from),
+                    )
+                    for ca, meter in previous.meters.items()
+                }
         # The statistics merge the app's days in at lower priority themselves,
         # so they get only the portal's points.
         await self._async_import_meter_statistics(data, now)
-        if (meter := self._meter_account_in(accounts)) is not None:
+        if data.scoped:
+            for ca, meter_data in data.meters.items():
+                if (account := accounts.get(ca)) is not None:
+                    _continue_meter_with_daily(meter_data, account)
+            self._mirror_scoped(data)
+        elif (meter := self._meter_account_in(accounts, data)) is not None:
             _continue_with_daily(data, meter)
         for account in accounts.values():
-            await self._async_insert_account_statistics(account, accounts, now)
+            await self._async_insert_account_statistics(account, accounts, now, data)
         # Fetching the bill logs in through the portal too, so it would only
         # fail; the next successful poll catches up on a due bill.
         data.bill = self.bill
         return data
 
-    def _meter_account_in(self, accounts: dict[str, AccountData]) -> AccountData | None:
-        return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
+    def _meter_account_in(
+        self, accounts: dict[str, AccountData], data: SmartMeterData | None = None
+    ) -> AccountData | None:
+        return next(
+            (a for a in accounts.values() if self.has_hourly(a, accounts, data)), None
+        )
+
+    def _mirror_scoped(self, data: SmartMeterData) -> None:
+        """Point the single sensor feed at one hourly account's data."""
+        primary = self._primary_meter(data)
+        data.usage = primary.usage if primary is not None else []
+        data.cost = primary.cost if primary is not None else []
+        data.daily_from = primary.daily_from if primary is not None else None
+
+    def _primary_meter(self, data: SmartMeterData) -> MeterData | None:
+        account_number = getattr(self.client, "account_number", None)
+        if account_number in data.meters:
+            return data.meters[account_number]
+        return next(iter(data.meters.values()), None)
 
     async def _async_import_meter_statistics(self, data: SmartMeterData, now: datetime) -> None:
         """Import the smart meter's usage and cost: hourly first, daily as a fallback.
@@ -221,11 +262,40 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         ended DAILY_FALLBACK_AFTER ago (until then the portal may still send
         them). A daily figure goes in as one value at 23:00 and is replaced
         once the portal has that day's hours. See merge_meter_hours.
+
+        When the portal was scraped per selected account, each account gets
+        its own statistic id (`mytnb:usage_<ca>`); the login-level id is not
+        written.
         """
         today = now.astimezone(TIMEZONE).date()
         window_start = datetime.combine(today - FETCH_WINDOW, time(), TIMEZONE)
         cutoff = today - DAILY_FALLBACK_AFTER
-        meter = self._meter_account_in(data.accounts)
+        if data.scoped:
+            for ca, meter_data in data.meters.items():
+                account = data.accounts.get(ca)
+                name = account.name if account is not None else ca
+                for key, label, attr, unit, points in (
+                    ("usage", "Usage", "kwh", UnitOfEnergy.KILO_WATT_HOUR, meter_data.usage),
+                    ("cost", "Cost", "rm", CURRENCY_MYR, meter_data.cost),
+                ):
+                    daily = {
+                        d.day: getattr(d, attr)
+                        for d in (account.days if account is not None else [])
+                        if d.published and window_start.date() <= d.day < cutoff
+                    }
+                    portal = {
+                        h: v for h, v in hourly_totals(points).items() if h >= window_start
+                    }
+                    await self._async_merge_statistics(
+                        f"{DOMAIN}:{key}_{ca}",
+                        f"MyTNB {name} {label}",
+                        unit,
+                        window_start,
+                        portal,
+                        daily,
+                    )
+            return
+        meter = self._meter_account_in(data.accounts, data)
         for key, label, attr, unit, points in (
             ("usage", "Usage", "kwh", UnitOfEnergy.KILO_WATT_HOUR, data.usage),
             ("cost", "Cost", "rm", CURRENCY_MYR, data.cost),
@@ -333,12 +403,22 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
             )
         return accounts, True
 
-    def has_hourly(self, account: AccountData, accounts: dict[str, AccountData]) -> bool:
+    def has_hourly(
+        self,
+        account: AccountData,
+        accounts: dict[str, AccountData],
+        data: SmartMeterData | None = None,
+    ) -> bool:
         """Whether the smartliving meter (hourly data) is this account's.
 
-        Smartliving names the meter's CA; failing that, a login with a single
-        smart meter account can only mean that one.
+        In CA-scoped mode the account has hourly data when the portal
+        returned a feed for it. Otherwise smartliving names the meter's CA;
+        failing that, a login with a single smart meter account can only
+        mean that one.
         """
+        source = data if data is not None else self.data
+        if source is not None and source.scoped:
+            return account.ca_number in source.meters
         if self.client.account_number is not None:
             return account.ca_number == self.client.account_number
         smart = [a for a in accounts.values() if a.is_smart_meter]
@@ -350,7 +430,11 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
 
     async def _async_insert_account_statistics(
-        self, account: AccountData, accounts: dict[str, AccountData], now: datetime
+        self,
+        account: AccountData,
+        accounts: dict[str, AccountData],
+        now: datetime,
+        data: SmartMeterData | None = None,
     ) -> None:
         """Import one account's daily usage and cost as statistics.
 
@@ -361,7 +445,7 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         today = now.astimezone(TIMEZONE).date()
         days = [d for d in account.days if d.published and d.day < today]
         series: list[tuple[str, str, str, str]] = []
-        if not self.has_hourly(account, accounts):
+        if not self.has_hourly(account, accounts, data):
             series += [
                 ("usage", "Usage", "kwh", UnitOfEnergy.KILO_WATT_HOUR),
                 ("cost", "Cost", "rm", CURRENCY_MYR),
@@ -593,6 +677,20 @@ def _continue_with_daily(data: SmartMeterData, meter: AccountData) -> None:
     data.daily_from = starts[0]
     data.usage = [*data.usage, *(EnergyPoint(t, d.kwh) for t, d in zip(starts, days))]
     data.cost = [*data.cost, *(EnergyPoint(t, d.rm) for t, d in zip(starts, days))]
+
+
+def _continue_meter_with_daily(meter: MeterData, account: AccountData) -> None:
+    """The same daily continuation for one CA-scoped meter feed."""
+    last_day = meter.usage[-1].start.astimezone(TIMEZONE).date() if meter.usage else None
+    days = [
+        d for d in account.days if d.published and (last_day is None or d.day > last_day)
+    ]
+    if not days:
+        return
+    starts = [datetime.combine(d.day, time(), TIMEZONE) for d in days]
+    meter.daily_from = starts[0]
+    meter.usage = [*meter.usage, *(EnergyPoint(t, d.kwh) for t, d in zip(starts, days))]
+    meter.cost = [*meter.cost, *(EnergyPoint(t, d.rm) for t, d in zip(starts, days))]
 
 
 def _keep_usage(account: AccountData, previous: AccountData) -> None:

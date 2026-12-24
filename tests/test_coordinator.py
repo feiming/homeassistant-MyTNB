@@ -912,3 +912,116 @@ async def test_nothing_rewritten_when_nothing_changed(
     )
 
     assert recorder["added"] == []
+
+
+# --- per-account (CA-scoped) hourly feeds -----------------------------------
+
+
+def _scoped_data(cm, hour, feeds):
+    """SmartMeterData with one MeterData per (ca, sdpudcid, usage, cost)."""
+    meters = {
+        ca: cm.MeterData(
+            ca_number=ca,
+            sdpudcid=sdpudcid,
+            usage=[cm.EnergyPoint(hour, usage)],
+            cost=[cm.EnergyPoint(hour, cost)],
+        )
+        for ca, sdpudcid, usage, cost in feeds
+    }
+    first = next(iter(meters.values()), None)
+    return cm.SmartMeterData(
+        usage=first.usage if first else [],
+        cost=first.cost if first else [],
+        meters=meters,
+        scoped=True,
+    )
+
+
+def _scoped_coordinator(cm, data, accounts, *ca_list):
+    ca_list = ca_list or tuple(accounts)
+    client = SimpleNamespace(
+        sdpudcid="1001",
+        account_number="210000000101",  # portal default: an unselected account
+        async_get_data=AsyncMock(return_value=data),
+        async_get_bill=AsyncMock(return_value=None),
+    )
+    entry = SimpleNamespace(
+        options={cm.CONF_ACCOUNTS: list(ca_list)}, unique_id="1001"
+    )
+    coord = cm.MyTNBCoordinator(MagicMock(), entry, client)
+    coord.mobile = SimpleNamespace(
+        async_get_all=AsyncMock(return_value=accounts)
+    )
+    coord._async_insert_statistics = AsyncMock()
+    coord._async_merge_statistics = AsyncMock()
+    return coord
+
+
+async def test_scoped_hourly_statistics_go_to_each_selected_ca(
+    coordinator_module, set_now
+):
+    """Hourly feeds are written per CA; the unselected login default gets none."""
+    cm = coordinator_module
+    ca_a, ca_b = "210000000102", "210000000103"
+    ca_daily = "210000000105"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    data = _scoped_data(cm, hour, [(ca_a, "2001", 1.0, 0.3), (ca_b, "3001", 2.0, 0.6)])
+    account_a = make_account(cm, ca_a)
+    account_b = make_account(cm, ca_b)
+    account_daily = make_account(cm, ca_daily, smart=False)
+    coord = _scoped_coordinator(
+        cm, data, {ca_a: account_a, ca_b: account_b, ca_daily: account_daily},
+        ca_a, ca_b, ca_daily,
+    )
+
+    await coord._async_update_data()
+
+    # The selected filter reaches the portal client.
+    assert coord.client.async_get_data.await_args.args[2] == frozenset(
+        {ca_a, ca_b, ca_daily}
+    )
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {
+        f"mytnb:usage_{ca_a}",
+        f"mytnb:cost_{ca_a}",
+        f"mytnb:usage_{ca_b}",
+        f"mytnb:cost_{ca_b}",
+    }
+    assert "mytnb:usage_1001" not in merged
+    # Hourly accounts skip the daily total series; the non-hourly one gets it.
+    assert set(_imported(coord)) == {
+        f"mytnb:usage_{ca_daily}",
+        f"mytnb:cost_{ca_daily}",
+    }
+
+
+async def test_portal_outage_keeps_scoped_feeds_per_ca(coordinator_module, set_now):
+    """While the portal is down, each CA keeps and merges its own hourly feed."""
+    cm = coordinator_module
+    ca_a = "210000000102"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    with_mobile = make_account(
+        cm,
+        ca_a,
+        days=[
+            _day(cm, 2026, 12, 9, 20.0, 5.0),
+            _day(cm, 2026, 12, 10, 21.0, 5.5),
+        ],
+    )
+    data = _scoped_data(cm, hour, [(ca_a, "2001", 1.5, 0.4)])
+    coord = _scoped_coordinator(cm, data, {ca_a: with_mobile}, ca_a)
+    coord.client.account_number = ca_a
+    coord.data = data
+    coord.client.async_get_data.side_effect = cm.MyTNBConnectionError("HTTP 500")
+
+    result = await coord._async_update_data()
+
+    assert result.scoped is True
+    assert set(result.meters) == {ca_a}
+    assert [p.value for p in result.meters[ca_a].usage] == [1.5, 21.0]
+    assert result.meters[ca_a].daily_from == _at(cm, 2026, 12, 10)
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {f"mytnb:usage_{ca_a}", f"mytnb:cost_{ca_a}"}
+    coord._async_insert_statistics.assert_not_awaited()

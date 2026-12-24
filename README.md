@@ -32,9 +32,11 @@ them into Home Assistant.
   consumption / return-to-grid sources in the Energy dashboard (updated once
   per bill).
 - **Energy dashboard**: hourly usage and cost are imported as external long-term
-  statistics (`mytnb:usage_<meter>` / `mytnb:cost_<meter>`), correctly backdated —
-  TNB publishes data roughly two days late, and the statistics are recorded at
-  the time the energy was actually used.
+  statistics, correctly backdated — TNB publishes data roughly two days late,
+  and the statistics are recorded at the time the energy was actually used.
+  Selected accounts with a smart meter each get their own hourly series
+  (`mytnb:usage_<ca>` / `mytnb:cost_<ca>`); a login with one smart meter keeps
+  `mytnb:usage_<meter>` / `mytnb:cost_<meter>`.
 - **Every account on the login** (new in 1.3.0), from the myTNB app's API: each
   electricity account (CA) gets a device named after the account
   (e.g. **MyTNB Home**), with these sensors. The smart meter's own account
