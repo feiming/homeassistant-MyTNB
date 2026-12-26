@@ -18,13 +18,20 @@ from homeassistant.helpers.aiohttp_client import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .api import TIMEZONE, MyTNBClient, MyTNBError
-from .const import CONF_DEVICE_ID, CONF_SMARTMETER_URL, DOMAIN
+from .const import (
+    CONF_DEVICE_ID,
+    CONF_SMARTMETER_URL,
+    CONF_TERMS_NOTICE,
+    DOMAIN,
+    ISSUE_ACCEPT_TERMS,
+)
 from .coordinator import MyTNBCoordinator
 from .mobile_api import MyTNBMobileClient
 
@@ -95,6 +102,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
             entry, data={**entry.data, CONF_DEVICE_ID: mobile.device_id}
         )
 
+    _async_raise_terms_notice(hass, entry)
+
     coordinator = MyTNBCoordinator(hass, entry, client, mobile)
     await coordinator.async_config_entry_first_refresh()
 
@@ -128,6 +137,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> boo
     _async_remove_merged_account_device(hass, entry, coordinator)
     _async_remove_unselected_accounts(hass, entry, coordinator)
     return True
+
+
+def _async_raise_terms_notice(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:
+    """Remind the user, once per login, to accept TNB's new Terms & Conditions.
+
+    Until they are accepted on the myTNB website, the portal won't open the
+    smart meter dashboard and hourly usage stops. The repair is persistent,
+    so it stays across restarts until confirmed or ignored; the flag on the
+    entry keeps it from being raised again after that.
+    """
+    if entry.data.get(CONF_TERMS_NOTICE):
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        f"{ISSUE_ACCEPT_TERMS}_{entry.entry_id}",
+        is_fixable=True,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=ISSUE_ACCEPT_TERMS,
+        translation_placeholders={"username": entry.data[CONF_USERNAME]},
+        learn_more_url="https://github.com/feiming/homeassistant-MyTNB#readme",
+    )
+    # Before the update listener is added, so this doesn't reload the entry.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_TERMS_NOTICE: True}
+    )
 
 
 def _async_remove_merged_account_device(
@@ -185,3 +221,8 @@ async def _async_update_listener(hass: HomeAssistant, entry: MyTNBConfigEntry) -
 async def async_unload_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> bool:
     """Unload a config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> None:
+    """Drop the entry's Terms & Conditions reminder if it is still open."""
+    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_ACCEPT_TERMS}_{entry.entry_id}")
