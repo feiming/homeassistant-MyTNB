@@ -6,6 +6,22 @@ hourly usage and daily cost from the smartliving dashboard, the latest bill,
 and every electricity account on your login from the myTNB app's API, and feeds
 them into Home Assistant.
 
+> **Existing users: accept TNB's new Terms & Conditions.** TNB has updated its
+> Terms & Conditions. Until you accept them, the myTNB portal won't open the
+> smart meter dashboard, so the integration can't fetch **hourly usage**. To
+> fix it:
+>
+> 1. Sign in at [www.mytnb.com.my](https://www.mytnb.com.my/) in a browser, using
+>    the same account the integration uses.
+> 2. When the new Terms & Conditions appear, read them and accept.
+> 3. Open **View Energy Usage** once to check that the usage chart loads.
+> 4. In Home Assistant, wait for the next poll, or reload the integration under
+>    *Settings → Devices & Services → Tenaga Nasional → ⋮ → Reload*.
+>
+> You don't need to reconfigure the integration or re-enter your password.
+> Hourly data for the missed days is filled in once access is restored, as far
+> back as the portal still keeps it.
+
 ## Features
 
 - **Smart meter sensors**: latest usage (kWh, the latest published hour),
@@ -166,7 +182,7 @@ Once configured, hourly usage shows up alongside your other energy sources:
 
 ## Cards
 
-Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
+Three cards come with the integration and chart an account's sensors
 (adapted from [sumanwhite666/homeassistant-MyTNB](https://github.com/sumanwhite666/homeassistant-MyTNB)):
 
 - `custom:mytnb-energy-card`: overview with daily and monthly charts, spikes,
@@ -175,11 +191,17 @@ Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
 - `custom:mytnb-tou-vs-general-card`: the last months' cost on ToU vs the
   General tariff.
 
-Copy the files to `/config/www/`, add each as a **JavaScript module** resource
-(`/local/mytnb-energy-card.js`, …) in *Settings → Dashboards → ⋮ → Resources*,
-then see [`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
+The integration loads them on every dashboard, so there is nothing to install:
+add a card from the dashboard editor, or see
+[`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
 `entity_prefix` is the account device's sensor prefix, e.g.
-`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`.
+`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`. After an
+upgrade, refresh the browser if a card still looks old.
+
+> **Upgrading from 1.3.0 or earlier?** If you copied the cards to
+> `/config/www/` by hand, remove their `/local/mytnb-*.js` entries under
+> *Settings → Dashboards → ⋮ → Resources* (and the files), or the old copies
+> may load instead of the ones that come with the integration.
 
 ## How it works (and why it looks odd)
 

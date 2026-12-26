@@ -101,5 +101,18 @@
       "account_spike_days": { "name": "Consumption spike days" },
       "account_status": { "name": "Account status" }
     }
+  },
+  "issues": {
+    "accept_terms": {
+      "title": "Accept TNB's new Terms & Conditions ({username})",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Accept TNB's new Terms & Conditions",
+            "description": "TNB has updated its Terms & Conditions. Until you accept them, the myTNB portal won't open the smart meter dashboard, so hourly usage for **{username}** stops updating.\n\n1. Sign in to [the myTNB website]({url}) as {username}.\n2. When the new Terms & Conditions appear, read them and accept.\n3. Open **View Energy Usage** once to check that the usage chart loads.\n\nThen submit this to dismiss the reminder. Hourly data for the missed days is filled in at the next poll, as far back as the portal still keeps it."
+          }
+        }
+      }
+    }
   }
 }

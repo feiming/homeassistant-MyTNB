@@ -9,6 +9,10 @@ CONF_DEVICE_ID = "device_id"
 # The CAs (account numbers) to track; absent means every account on the login.
 CONF_ACCOUNTS = "accounts"
 CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
+# Set once the "accept TNB's new Terms & Conditions" repair has been raised
+# for the entry, so it is raised only once.
+CONF_TERMS_NOTICE = "terms_notice_2026_12"
+ISSUE_ACCEPT_TERMS = "accept_terms"
 
 # TNB publishes data roughly two days late, so frequent polling gains
 # nothing; four fetches a day picks up each newly published batch while
