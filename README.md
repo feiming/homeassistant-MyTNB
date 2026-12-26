@@ -166,7 +166,7 @@ Once configured, hourly usage shows up alongside your other energy sources:
 
 ## Cards
 
-Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
+Three cards come with the integration and chart an account's sensors
 (adapted from [sumanwhite666/homeassistant-MyTNB](https://github.com/sumanwhite666/homeassistant-MyTNB)):
 
 - `custom:mytnb-energy-card`: overview with daily and monthly charts, spikes,
@@ -175,11 +175,17 @@ Three optional cards in [`lovelace/`](lovelace/) chart an account's sensors
 - `custom:mytnb-tou-vs-general-card`: the last months' cost on ToU vs the
   General tariff.
 
-Copy the files to `/config/www/`, add each as a **JavaScript module** resource
-(`/local/mytnb-energy-card.js`, …) in *Settings → Dashboards → ⋮ → Resources*,
-then see [`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
+The integration loads them on every dashboard, so there is nothing to install:
+add a card from the dashboard editor, or see
+[`lovelace/dashboard.yaml`](lovelace/dashboard.yaml) for an example.
 `entity_prefix` is the account device's sensor prefix, e.g.
-`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`.
+`sensor.mytnb_home` for `sensor.mytnb_home_latest_daily_usage`. After an
+upgrade, refresh the browser if a card still looks old.
+
+> **Upgrading from 1.3.0 or earlier?** If you copied the cards to
+> `/config/www/` by hand, remove their `/local/mytnb-*.js` entries under
+> *Settings → Dashboards → ⋮ → Resources* (and the files), or the old copies
+> may load instead of the ones that come with the integration.
 
 ## How it works (and why it looks odd)
 

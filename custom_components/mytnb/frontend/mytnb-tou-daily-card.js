@@ -296,10 +296,14 @@ class MyTNBTouDailyCard extends HTMLElement {
   }
 }
 
-customElements.define("mytnb-tou-daily-card", MyTNBTouDailyCard);
-window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "mytnb-tou-daily-card",
-  name: "myTNB ToU Peak vs Non-Peak Daily Card",
-  description: "Graphical daily comparison of Time-of-Use Peak vs Non-Peak (Off-Peak) energy usage and cost.",
-});
+// Loaded by the integration and possibly also by an old manual
+// /local/ resource: define the card only once.
+if (!customElements.get("mytnb-tou-daily-card")) {
+  customElements.define("mytnb-tou-daily-card", MyTNBTouDailyCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "mytnb-tou-daily-card",
+    name: "myTNB ToU Peak vs Non-Peak Daily Card",
+    description: "Graphical daily comparison of Time-of-Use Peak vs Non-Peak (Off-Peak) energy usage and cost.",
+  });
+}

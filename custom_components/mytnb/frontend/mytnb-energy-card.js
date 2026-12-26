@@ -304,10 +304,14 @@ class MyTNBEnergyCard extends HTMLElement {
   }
 }
 
-customElements.define("mytnb-energy-card", MyTNBEnergyCard);
-window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "mytnb-energy-card",
-  name: "myTNB Energy Analytics Card",
-  description: "Displays Peak/Off-Peak daily charts, monthly history, ToU split, and billing analytics for myTNB.",
-});
+// Loaded by the integration and possibly also by an old manual
+// /local/ resource: define the card only once.
+if (!customElements.get("mytnb-energy-card")) {
+  customElements.define("mytnb-energy-card", MyTNBEnergyCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "mytnb-energy-card",
+    name: "myTNB Energy Analytics Card",
+    description: "Displays Peak/Off-Peak daily charts, monthly history, ToU split, and billing analytics for myTNB.",
+  });
+}

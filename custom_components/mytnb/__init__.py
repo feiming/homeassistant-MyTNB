@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
@@ -12,9 +15,12 @@ from homeassistant.helpers.aiohttp_client import (
     async_create_clientsession,
     async_get_clientsession,
 )
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.typing import ConfigType
+from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .api import TIMEZONE, MyTNBClient, MyTNBError
@@ -24,7 +30,38 @@ from .mobile_api import MyTNBMobileClient
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# The Lovelace cards shipped with the integration, served from frontend/.
+CARDS_URL = f"/{DOMAIN}/cards"
+CARDS = (
+    "mytnb-energy-card.js",
+    "mytnb-tou-daily-card.js",
+    "mytnb-tou-vs-general-card.js",
+)
+
 type MyTNBConfigEntry = ConfigEntry[MyTNBCoordinator]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Serve the cards and load them on every dashboard.
+
+    Runs once per Home Assistant start, before any entry is set up, so the
+    cards are there without adding dashboard resources by hand.
+    """
+    await hass.http.async_register_static_paths(
+        [
+            StaticPathConfig(
+                CARDS_URL, str(Path(__file__).parent / "frontend"), cache_headers=True
+            )
+        ]
+    )
+    # The version in the URL makes browsers fetch the cards again after an
+    # upgrade instead of using a cached copy.
+    version = (await async_get_integration(hass, DOMAIN)).version
+    for card in CARDS:
+        add_extra_js_url(hass, f"{CARDS_URL}/{card}?v={version}")
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> bool:

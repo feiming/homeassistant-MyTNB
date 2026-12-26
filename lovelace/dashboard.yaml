@@ -1,9 +1,7 @@
 # Example Home Assistant Lovelace Dashboard for myTNB Energy Analytics
-# 1. Copy lovelace/mytnb-energy-card.js to /config/www/mytnb-energy-card.js
-# 2. Add Resource in Settings -> Dashboards -> Resources:
-#      URL: /local/mytnb-energy-card.js   Type: JavaScript Module
-# 3. Replace the entity_prefix values below with your actual entity prefix
-#    (check Settings -> Devices & Services -> Tenaga Nasional -> Entities).
+# The cards come with the integration; nothing to copy or add as a resource.
+# Replace the entity_prefix values below with your actual entity prefix
+# (check Settings -> Devices & Services -> Tenaga Nasional -> Entities).
 
 title: Energy & myTNB Analytics
 views:
