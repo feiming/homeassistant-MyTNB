@@ -34,9 +34,9 @@ them into Home Assistant.
 - **Energy dashboard**: hourly usage and cost are imported as external long-term
   statistics, correctly backdated — TNB publishes data roughly two days late,
   and the statistics are recorded at the time the energy was actually used.
-  Selected accounts with a smart meter each get their own hourly series
-  (`mytnb:usage_<ca>` / `mytnb:cost_<ca>`); a login with one smart meter keeps
-  `mytnb:usage_<meter>` / `mytnb:cost_<meter>`.
+  The login's own smart meter is always `mytnb:usage_<meter>` /
+  `mytnb:cost_<meter>`; other selected accounts with a smart meter get
+  `mytnb:usage_<ca>` / `mytnb:cost_<ca>`.
 - **Every account on the login** (new in 1.3.0), from the myTNB app's API: each
   electricity account (CA) gets a device named after the account
   (e.g. **MyTNB Home**), with these sensors. The smart meter's own account

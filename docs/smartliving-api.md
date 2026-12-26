@@ -101,9 +101,10 @@ The page embeds:
 For a login with several smart meters, each meter's own smart meter page is
 opened before its dashboard, so the session selects that account and the
 dashboard names its CA and meter id. Only accounts selected in the
-integration's options are scraped; their hourly statistics are stored under
-`mytnb:usage_<ca>` / `mytnb:cost_<ca>` (a login with a single smart meter
-keeps the login-level statistic id).
+integration's options (plus the login's own meter) are scraped; the login's own
+smart meter is always stored under `mytnb:usage_<meter>` /
+`mytnb:cost_<meter>`, and other selected accounts with a smart meter get
+`mytnb:usage_<ca>` / `mytnb:cost_<ca>`.
 
 The smartliving firewall rejects requests without browser-like headers (`Host`,
 `Accept`, `Accept-Encoding`, `Accept-Language`, `User-Agent`). Since 11 December

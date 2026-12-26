@@ -155,6 +155,9 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         self._credentials_failures = 0
 
         data.accounts, _ = await self._async_fetch_accounts()
+        if data.scoped:
+            # The meter sensors show the entry's own meter, as meter_account says.
+            self._mirror_scoped(data)
         await self._async_import_meter_statistics(data, now)
         for account in data.accounts.values():
             await self._async_insert_account_statistics(account, data.accounts, now, data)
@@ -249,10 +252,43 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         data.daily_from = primary.daily_from if primary is not None else None
 
     def _primary_meter(self, data: SmartMeterData) -> MeterData | None:
-        account_number = getattr(self.client, "account_number", None)
-        if account_number in data.meters:
-            return data.meters[account_number]
+        ca = self.primary_ca(data)
+        if ca is not None:
+            return data.meters[ca]
         return next(iter(data.meters.values()), None)
+
+    def primary_ca(self, data: SmartMeterData | None = None) -> str | None:
+        """The CA of this entry's own meter, when the feeds are per CA.
+
+        That is the meter meter_id names (setup made it the entry's unique
+        id), so it is the meter existing statistics and the smart meter
+        device already belong to. Failing that (a replaced meter has a new
+        id), the meter smartliving opened at login. None if neither was
+        scraped.
+        """
+        source = data if data is not None else self.data
+        if source is None or not source.scoped:
+            return None
+        for ca, meter in source.meters.items():
+            if meter.sdpudcid == self.meter_id:
+                return ca
+        account_number = getattr(self.client, "account_number", None)
+        return account_number if account_number in source.meters else None
+
+    def _meter_statistic(
+        self, key: str, label: str, ca: str, data: SmartMeterData
+    ) -> tuple[str, str]:
+        """Statistic id and name for one CA-scoped hourly feed.
+
+        The entry's own meter keeps the login-level id, so adding meters
+        never moves existing statistics. Other meters use their CA, the id
+        their daily series already had: the hourly data replaces it in place.
+        """
+        if ca == self.primary_ca(data):
+            return f"{DOMAIN}:{key}_{self.meter_id}", f"MyTNB {label}"
+        account = data.accounts.get(ca)
+        name = account.name if account is not None else ca
+        return f"{DOMAIN}:{key}_{ca}", f"MyTNB {name} {label}"
 
     async def _async_import_meter_statistics(self, data: SmartMeterData, now: datetime) -> None:
         """Import the smart meter's usage and cost: hourly first, daily as a fallback.
@@ -263,9 +299,9 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         them). A daily figure goes in as one value at 23:00 and is replaced
         once the portal has that day's hours. See merge_meter_hours.
 
-        When the portal was scraped per selected account, each account gets
-        its own statistic id (`mytnb:usage_<ca>`); the login-level id is not
-        written.
+        When the portal was scraped for multiple meters, the entry's own
+        meter keeps its login-level statistic id (`mytnb:usage_<meter>`), and
+        other meters use `mytnb:usage_<ca>`.
         """
         today = now.astimezone(TIMEZONE).date()
         window_start = datetime.combine(today - FETCH_WINDOW, time(), TIMEZONE)
@@ -273,7 +309,6 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
         if data.scoped:
             for ca, meter_data in data.meters.items():
                 account = data.accounts.get(ca)
-                name = account.name if account is not None else ca
                 for key, label, attr, unit, points in (
                     ("usage", "Usage", "kwh", UnitOfEnergy.KILO_WATT_HOUR, meter_data.usage),
                     ("cost", "Cost", "rm", CURRENCY_MYR, meter_data.cost),
@@ -286,9 +321,10 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
                     portal = {
                         h: v for h, v in hourly_totals(points).items() if h >= window_start
                     }
+                    statistic_id, name = self._meter_statistic(key, label, ca, data)
                     await self._async_merge_statistics(
-                        f"{DOMAIN}:{key}_{ca}",
-                        f"MyTNB {name} {label}",
+                        statistic_id,
+                        name,
                         unit,
                         window_start,
                         portal,
@@ -427,6 +463,9 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
     def meter_account(self) -> AccountData | None:
         """The account the smart meter (hourly data) belongs to, if known."""
         accounts: dict[str, AccountData] = self.data.accounts if self.data is not None else {}
+        if self.data is not None and self.data.scoped:
+            ca = self.primary_ca()
+            return accounts.get(ca) if ca is not None else None
         return next((a for a in accounts.values() if self.has_hourly(a, accounts)), None)
 
     async def _async_insert_account_statistics(
@@ -619,6 +658,10 @@ def hourly_totals(points: list[EnergyPoint]) -> dict[datetime, float]:
     return hourly
 
 
+def _start_of_day(day: date) -> datetime:
+    return datetime.combine(day, time(), TIMEZONE)
+
+
 def _end_of_day(day: date) -> datetime:
     return datetime.combine(day, time(23), TIMEZONE)
 
@@ -631,9 +674,11 @@ def merge_meter_hours(
     """The smart meter's hours: the portal's first, then stored ones, daily last.
 
     A day stored as a single 23:00 value was filled in from a daily figure;
-    once the portal has hours for that day they replace it (the 23:00 value
-    becomes the portal's 23:00 hour, or zero until the portal has it). A
-    daily figure is only used for a day with no hourly data, stored or new.
+    a day stored as a single 00:00 value may come from an account's prior
+    daily series before hourly data took it over. Once the portal has hours
+    for that day they replace it (the placeholder becomes the portal's hour,
+    or zero until the portal has it). A daily figure is only used for a day
+    with no hourly data, stored or new.
     """
     by_day: dict[date, list[datetime]] = {}
     for hour in stored:
@@ -642,12 +687,18 @@ def merge_meter_hours(
         day for day, hours in by_day.items()
         if len(hours) == 1 and hours[0] == _end_of_day(day)
     }
+    midnight_days = {
+        day for day, hours in by_day.items()
+        if len(hours) == 1 and hours[0] == _start_of_day(day)
+    }
     hourly_days = set(by_day) - daily_days
     portal_days = {hour.astimezone(TIMEZONE).date() for hour in portal}
 
     merged = dict(stored)
     for day in daily_days & portal_days:
         merged[_end_of_day(day)] = 0.0
+    for day in midnight_days & portal_days:
+        merged[_start_of_day(day)] = 0.0
     for day, value in daily.items():
         if day not in hourly_days and day not in portal_days:
             merged[_end_of_day(day)] = value
