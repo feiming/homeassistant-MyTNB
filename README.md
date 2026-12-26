@@ -6,6 +6,22 @@ hourly usage and daily cost from the smartliving dashboard, the latest bill,
 and every electricity account on your login from the myTNB app's API, and feeds
 them into Home Assistant.
 
+> **Existing users: accept TNB's new Terms & Conditions.** TNB has updated its
+> Terms & Conditions. Until you accept them, the myTNB portal won't open the
+> smart meter dashboard, so the integration can't fetch **hourly usage**. To
+> fix it:
+>
+> 1. Sign in at [www.mytnb.com.my](https://www.mytnb.com.my/) in a browser, using
+>    the same account the integration uses.
+> 2. When the new Terms & Conditions appear, read them and accept.
+> 3. Open **View Energy Usage** once to check that the usage chart loads.
+> 4. In Home Assistant, wait for the next poll, or reload the integration under
+>    *Settings → Devices & Services → Tenaga Nasional → ⋮ → Reload*.
+>
+> You don't need to reconfigure the integration or re-enter your password.
+> Hourly data for the missed days is filled in once access is restored, as far
+> back as the portal still keeps it.
+
 ## Features
 
 - **Smart meter sensors**: latest usage (kWh, the latest published hour),
