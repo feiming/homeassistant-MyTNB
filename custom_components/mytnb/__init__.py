@@ -157,7 +157,11 @@ def _async_raise_terms_notice(hass: HomeAssistant, entry: MyTNBConfigEntry) -> N
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key=ISSUE_ACCEPT_TERMS,
-        translation_placeholders={"username": entry.data[CONF_USERNAME]},
+        translation_placeholders={
+            "username": entry.data[CONF_USERNAME],
+            # hassfest rejects URLs in the translation strings themselves.
+            "url": "https://www.mytnb.com.my/",
+        },
         learn_more_url="https://github.com/feiming/homeassistant-MyTNB#readme",
     )
     # Before the update listener is added, so this doesn't reload the entry.

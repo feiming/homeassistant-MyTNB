@@ -109,7 +109,7 @@
         "step": {
           "confirm": {
             "title": "Accept TNB's new Terms & Conditions",
-            "description": "TNB has updated its Terms & Conditions. Until you accept them, the myTNB portal won't open the smart meter dashboard, so hourly usage for **{username}** stops updating.\n\n1. Sign in at [www.mytnb.com.my](https://www.mytnb.com.my/) as {username}.\n2. When the new Terms & Conditions appear, read them and accept.\n3. Open **View Energy Usage** once to check that the usage chart loads.\n\nThen submit this to dismiss the reminder. Hourly data for the missed days is filled in at the next poll, as far back as the portal still keeps it."
+            "description": "TNB has updated its Terms & Conditions. Until you accept them, the myTNB portal won't open the smart meter dashboard, so hourly usage for **{username}** stops updating.\n\n1. Sign in to [the myTNB website]({url}) as {username}.\n2. When the new Terms & Conditions appear, read them and accept.\n3. Open **View Energy Usage** once to check that the usage chart loads.\n\nThen submit this to dismiss the reminder. Hourly data for the missed days is filled in at the next poll, as far back as the portal still keeps it."
           }
         }
       }
