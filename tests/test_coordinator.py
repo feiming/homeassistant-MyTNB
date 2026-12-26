@@ -912,3 +912,281 @@ async def test_nothing_rewritten_when_nothing_changed(
     )
 
     assert recorder["added"] == []
+
+
+# --- per-account (CA-scoped) hourly feeds -----------------------------------
+
+
+def _scoped_data(cm, hour, feeds):
+    """SmartMeterData with one MeterData per (ca, sdpudcid, usage, cost)."""
+    meters = {
+        ca: cm.MeterData(
+            ca_number=ca,
+            sdpudcid=sdpudcid,
+            usage=[cm.EnergyPoint(hour, usage)],
+            cost=[cm.EnergyPoint(hour, cost)],
+        )
+        for ca, sdpudcid, usage, cost in feeds
+    }
+    first = next(iter(meters.values()), None)
+    return cm.SmartMeterData(
+        usage=first.usage if first else [],
+        cost=first.cost if first else [],
+        meters=meters,
+        scoped=True,
+    )
+
+
+def _scoped_coordinator(cm, data, accounts, *ca_list):
+    ca_list = ca_list or tuple(accounts)
+    client = SimpleNamespace(
+        sdpudcid="1001",
+        account_number="210000000101",  # portal default: an unselected account
+        async_get_data=AsyncMock(return_value=data),
+        async_get_bill=AsyncMock(return_value=None),
+    )
+    entry = SimpleNamespace(
+        options={cm.CONF_ACCOUNTS: list(ca_list)}, unique_id="1001"
+    )
+    coord = cm.MyTNBCoordinator(MagicMock(), entry, client)
+    coord.mobile = SimpleNamespace(
+        async_get_all=AsyncMock(return_value=accounts)
+    )
+    coord._async_insert_statistics = AsyncMock()
+    coord._async_merge_statistics = AsyncMock()
+    return coord
+
+
+async def test_scoped_hourly_statistics_go_to_each_selected_ca(
+    coordinator_module, set_now
+):
+    """Primary meter keeps mytnb:*_<meter_id>; extra smart meters use _<ca>."""
+    cm = coordinator_module
+    ca_primary = "210000000101"
+    ca_extra = "210000000103"
+    ca_daily = "210000000105"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    data = _scoped_data(
+        cm, hour, [(ca_primary, "1001", 1.0, 0.3), (ca_extra, "3001", 2.0, 0.6)]
+    )
+    account_primary = make_account(cm, ca_primary)
+    account_extra = make_account(cm, ca_extra)
+    account_daily = make_account(cm, ca_daily, smart=False)
+    coord = _scoped_coordinator(
+        cm,
+        data,
+        {ca_primary: account_primary, ca_extra: account_extra, ca_daily: account_daily},
+        ca_primary,
+        ca_extra,
+        ca_daily,
+    )
+
+    await coord._async_update_data()
+
+    # The selected filter reaches the portal client.
+    assert coord.client.async_get_data.await_args.args[2] == frozenset(
+        {ca_primary, ca_extra, ca_daily}
+    )
+    merged = {c.args[0]: c.args[1] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {
+        "mytnb:usage_1001": "MyTNB Usage",
+        "mytnb:cost_1001": "MyTNB Cost",
+        f"mytnb:usage_{ca_extra}": f"MyTNB {account_extra.name} Usage",
+        f"mytnb:cost_{ca_extra}": f"MyTNB {account_extra.name} Cost",
+    }
+    # Hourly accounts skip the daily total series; the non-hourly one gets it.
+    assert set(_imported(coord)) == {
+        f"mytnb:usage_{ca_daily}",
+        f"mytnb:cost_{ca_daily}",
+    }
+
+
+async def test_unticking_accounts_on_single_meter_keeps_primary_statistic_id(
+    coordinator_module, set_now
+):
+    """A saved selection with a single smart meter stays on mytnb:*_<meter_id>."""
+    cm = coordinator_module
+    ca_primary = "210000000101"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    data = cm.SmartMeterData(
+        usage=[cm.EnergyPoint(hour, 1.0)],
+        cost=[cm.EnergyPoint(hour, 0.3)],
+        scoped=False,
+    )
+    account_primary = make_account(cm, ca_primary)
+    coord = _scoped_coordinator(cm, data, {ca_primary: account_primary}, ca_primary)
+
+    await coord._async_update_data()
+
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {"mytnb:usage_1001", "mytnb:cost_1001"}
+    assert f"mytnb:usage_{ca_primary}" not in merged
+
+
+async def test_primary_meter_keeps_id_and_sensors_regardless_of_dict_order(
+    coordinator_module, set_now
+):
+    """Primary meter keeps mytnb:*_<meter_id>, meter_account(), and sensor feed."""
+    cm = coordinator_module
+    ca_primary = "210000000101"
+    ca_extra = "210000000102"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    # Put the extra meter first in both data.meters and data.accounts.
+    data = _scoped_data(
+        cm, hour, [(ca_extra, "2001", 9.0, 2.7), (ca_primary, "1001", 1.5, 0.45)]
+    )
+    account_extra = make_account(cm, ca_extra)
+    account_primary = make_account(cm, ca_primary)
+    coord = _scoped_coordinator(
+        cm,
+        data,
+        {ca_extra: account_extra, ca_primary: account_primary},
+        ca_extra,
+        ca_primary,
+    )
+    # Even if client.account_number pointed elsewhere, meter_id wins.
+    coord.client.account_number = ca_extra
+
+    result = await coord._async_update_data()
+    coord.data = result
+
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {
+        "mytnb:usage_1001",
+        "mytnb:cost_1001",
+        f"mytnb:usage_{ca_extra}",
+        f"mytnb:cost_{ca_extra}",
+    }
+    assert coord.meter_account() is account_primary
+    assert [p.value for p in result.usage] == [1.5]
+    assert [p.value for p in result.cost] == [0.45]
+
+
+async def test_replaced_meter_falls_back_to_login_meter(coordinator_module, set_now):
+    """When meter_id is gone (replaced meter), primary_ca falls back to login CA."""
+    cm = coordinator_module
+    ca_primary = "210000000101"
+    ca_extra = "210000000102"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    # Entry unique_id is still "1001", but the physical meter now has sdpudcid "9999".
+    data = _scoped_data(
+        cm, hour, [(ca_extra, "2001", 9.0, 2.7), (ca_primary, "9999", 1.5, 0.45)]
+    )
+    account_extra = make_account(cm, ca_extra)
+    account_primary = make_account(cm, ca_primary)
+    coord = _scoped_coordinator(
+        cm,
+        data,
+        {ca_extra: account_extra, ca_primary: account_primary},
+        ca_extra,
+        ca_primary,
+    )
+    coord.client.account_number = ca_primary
+
+    result = await coord._async_update_data()
+    coord.data = result
+
+    assert coord.primary_ca() == ca_primary
+    assert coord.meter_account() is account_primary
+    assert [p.value for p in result.usage] == [1.5]
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {
+        "mytnb:usage_1001",
+        "mytnb:cost_1001",
+        f"mytnb:usage_{ca_extra}",
+        f"mytnb:cost_{ca_extra}",
+    }
+
+
+async def test_portal_outage_keeps_scoped_feeds_per_ca(coordinator_module, set_now):
+    """While the portal is down, each CA keeps and merges its own hourly feed."""
+    cm = coordinator_module
+    ca_primary = "210000000101"
+    ca_extra = "210000000102"
+    set_now(2026, 12, 11, 9, 0)
+    hour = _at(cm, 2026, 12, 9, 10)
+    primary_mobile = make_account(
+        cm,
+        ca_primary,
+        days=[
+            _day(cm, 2026, 12, 9, 10.0, 2.5),
+            _day(cm, 2026, 12, 10, 12.0, 3.0),
+        ],
+    )
+    extra_mobile = make_account(
+        cm,
+        ca_extra,
+        days=[
+            _day(cm, 2026, 12, 9, 20.0, 5.0),
+            _day(cm, 2026, 12, 10, 21.0, 5.5),
+        ],
+    )
+    data = _scoped_data(
+        cm, hour, [(ca_primary, "1001", 0.5, 0.1), (ca_extra, "2001", 1.5, 0.4)]
+    )
+    coord = _scoped_coordinator(
+        cm,
+        data,
+        {ca_primary: primary_mobile, ca_extra: extra_mobile},
+        ca_primary,
+        ca_extra,
+    )
+    coord.data = data
+    coord.client.async_get_data.side_effect = cm.MyTNBConnectionError("HTTP 500")
+
+    result = await coord._async_update_data()
+
+    assert result.scoped is True
+    assert set(result.meters) == {ca_primary, ca_extra}
+    assert [p.value for p in result.meters[ca_primary].usage] == [0.5, 12.0]
+    assert [p.value for p in result.meters[ca_extra].usage] == [1.5, 21.0]
+    assert result.meters[ca_extra].daily_from == _at(cm, 2026, 12, 10)
+    assert [p.value for p in result.usage] == [0.5, 12.0]
+    merged = {c.args[0] for c in coord._async_merge_statistics.await_args_list}
+    assert merged == {
+        "mytnb:usage_1001",
+        "mytnb:cost_1001",
+        f"mytnb:usage_{ca_extra}",
+        f"mytnb:cost_{ca_extra}",
+    }
+    coord._async_insert_statistics.assert_not_awaited()
+
+
+async def test_extra_meter_daily_series_taken_over_without_double_counting(
+    coordinator_module, fresh_data, bill, recorder
+):
+    """Hourly data replaces a prior daily 00:00 series in place without double counting."""
+    cm = coordinator_module
+    coord = make_coordinator(cm, fresh_data, bill)
+    start = _at(cm, 2026, 12, 7)
+    # Daily points written by _async_insert_account_statistics sit at 00:00.
+    # Base sum before Dec 7 is 121 - 21 = 100.
+    recorder["rows"] = [
+        _row(cm, _at(cm, 2026, 12, 7, 0), 21.0, 121.0),
+        _row(cm, _at(cm, 2026, 12, 8, 0), 20.0, 141.0),
+    ]
+    # Dec 7 has all 24 hours (24 kWh); Dec 8 is partial and misses 00:00 (23 kWh).
+    portal = {
+        **{_at(cm, 2026, 12, 7, h): 1.0 for h in range(24)},
+        **{_at(cm, 2026, 12, 8, h): 1.0 for h in range(1, 24)},
+    }
+
+    await cm.MyTNBCoordinator._async_merge_statistics(
+        coord,
+        "s",
+        "MyTNB Office Usage",
+        "kWh",
+        start,
+        portal,
+        {date(2026, 12, 7): 21.0, date(2026, 12, 8): 20.0},
+    )
+
+    written = {r["start"]: (r["state"], r["sum"]) for r in recorder["added"]}
+    assert written[_at(cm, 2026, 12, 7, 0)] == (1.0, 101.0)
+    assert written[_at(cm, 2026, 12, 7, 23)] == (1.0, 124.0)
+    assert written[_at(cm, 2026, 12, 8, 0)] == (0.0, 124.0)
+    assert written[_at(cm, 2026, 12, 8, 23)] == (1.0, 147.0)

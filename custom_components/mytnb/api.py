@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from time import monotonic
@@ -68,7 +68,22 @@ _HTML_HEADERS = {
 }
 
 _SMARTMETER_PATH_RE = re.compile(r"/AccountManagement/SmartMeter/Index/TRIL\?caNo=[^\"\s]+")
+# The account dropdown on the myaccount dashboard: one <li> per account on
+# the login, its id the selector CheckIsPrepaymentCA takes and its title
+# ending in the 12-digit Contract Account ("Home - 210000000101").
+_ACCOUNT_LIST_ITEM_RE = re.compile(r"(?is)<li\b([^>]*)>(.*?)</li>")
+_ACCOUNT_LIST_ITEM_CLASS_RE = re.compile(r"\baccountListItem\b")
+_ATTR_ID_RE = re.compile(r'\bid=["\']([^"\']+)["\']')
+_ACCOUNT_DIGITS_RE = re.compile(r"\b(\d{12})\b")
+# The dashboard states which account it was rendered for.
+_SELECTED_ACCOUNT_RE = re.compile(r'var\s+accountNo\s*=\s*"(\d{12})"')
 _FORM_FIELD_RE = re.compile(r'name="([^"]+)" value="([^"]*)"')
+# The smartmeter page auto-submits a form posting these fields to smartliving.
+_FORM_RE = re.compile(r"(?is)<form\b([^>]*)>(.*?)</form>")
+_FORM_ACTION_RE = re.compile(r'\baction=["\']([^"\']+)["\']', re.I)
+_INPUT_TAG_RE = re.compile(r"(?is)<input\b[^>]*>")
+_INPUT_NAME_RE = re.compile(r'\bname=["\']([^"\']+)["\']', re.I)
+_INPUT_VALUE_RE = re.compile(r'\bvalue=["\']([^"\']*)["\']', re.I)
 _SDPUDCID_RE = re.compile(r'"sdpudcid":"(\d+)"')
 _BILL_TOKEN_RE = re.compile(r"PrintPDF\(\s*'([0-9A-Fa-f]+)'\s*\)")
 # Account-level JSON embedded in the dashboard of any logged-in account,
@@ -129,6 +144,7 @@ MAINTENANCE_WINDOW_END = time(1, 0)
 
 # Account dashboard paths, joined to _ACCOUNT_BASE at request time.
 _ACCOUNT_DASHBOARD_PATH = "/AccountManagement/IndividualDashboard"
+_ACCOUNT_SWITCH_PATH = "/AccountManagement/IndividualDashboard/CheckIsPrepaymentCA"
 _INIT_PROTECT_PATH = "/AccountManagement/ViewAccountProfile/InitProtectID"
 _PRINT_PDF_PATH = "/AccountManagement/ViewAccountProfile/PrintPDF2"
 
@@ -195,9 +211,31 @@ class EnergyPoint:
     value: float
 
 
+@dataclass(frozen=True, slots=True)
+class MeterInfo:
+    """One smart meter on the login: its origins and ids."""
+
+    ca_number: str | None
+    sdpudcid: str
+    path: str
+
+
+@dataclass(slots=True)
+class MeterData:
+    """Usage and cost timeseries for one meter (one Contract Account)."""
+
+    ca_number: str | None
+    sdpudcid: str | None
+    usage: list[EnergyPoint] = field(default_factory=list)
+    cost: list[EnergyPoint] = field(default_factory=list)
+    # While the portal is down, usage and cost continue with one point per
+    # day from the app's API; this is where those daily points start.
+    daily_from: datetime | None = None
+
+
 @dataclass(slots=True)
 class SmartMeterData:
-    """Usage and cost timeseries for one meter."""
+    """Usage and cost timeseries for one meter, or one per selected account."""
 
     usage: list[EnergyPoint]
     cost: list[EnergyPoint]
@@ -207,6 +245,11 @@ class SmartMeterData:
     # While the portal is down, usage and cost continue with one point per
     # day from the app's API; this is where those daily points start.
     daily_from: datetime | None = None
+    # Per-CA hourly feeds when more than one smart meter was scraped.
+    meters: dict[str, MeterData] = field(default_factory=dict)
+    # True when `meters` has per-CA hourly feeds for multiple meters; the
+    # entry's own meter still keeps its login-level statistic id.
+    scoped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +457,51 @@ def _is_login_url(url: Any) -> bool:
     return "login" in str(getattr(url, "path", "")).lower()
 
 
+def _parse_account_list(html: str) -> dict[str, str]:
+    """Map each account-list selector on the dashboard to its CA number.
+
+    ``selectedAccountID`` takes the selector (the <li>'s id), not the CA, so
+    the list's titles are read to learn which account each selector is.
+    """
+    accounts: dict[str, str] = {}
+    for attrs, body in _ACCOUNT_LIST_ITEM_RE.findall(html):
+        if not _ACCOUNT_LIST_ITEM_CLASS_RE.search(attrs):
+            continue
+        selector = _ATTR_ID_RE.search(attrs)
+        if selector is None:
+            continue
+        ca_number = _ACCOUNT_DIGITS_RE.search(_TAG_RE.sub(" ", body))
+        if ca_number is not None:
+            accounts.setdefault(selector.group(1), ca_number.group(1))
+    return accounts
+
+
+def _smartmeter_handoff(html: str) -> tuple[str, dict[str, str]] | None:
+    """The form the smartmeter page auto-submits to open smartliving.
+
+    The page posts USERTOKEN and the account's CA_NO to smartliving's
+    /login?renew; without it smartliving keeps showing whichever meter it
+    last had, which on a multi-account login is always the first one.
+    """
+    for attrs, body in _FORM_RE.findall(html):
+        fields: dict[str, str] = {}
+        for tag in _INPUT_TAG_RE.findall(body):
+            name = _INPUT_NAME_RE.search(tag)
+            value = _INPUT_VALUE_RE.search(tag)
+            if name is not None and value is not None:
+                fields[name.group(1)] = value.group(1)
+        if "USERTOKEN" not in fields or "CA_NO" not in fields:
+            continue
+        action = _FORM_ACTION_RE.search(attrs)
+        if action is None:
+            continue
+        url = action.group(1).replace("&amp;", "&")
+        if url.startswith("/"):
+            url = f"{_SMARTLIVING_BASE}{url}"
+        return url, fields
+    return None
+
+
 class MyTNBClient:
     """Client for the MyTNB smart meter portal.
 
@@ -436,6 +524,12 @@ class MyTNBClient:
         self._username = username
         self._password = password
         self._smartmeter_path = extract_smartmeter_path(smartmeter_url) if smartmeter_url else None
+        self._smartmeter_paths: list[str] | None = None
+        self._meter_infos: list[MeterInfo] | None = None
+        self._active_path: str | None = None
+        # The accounts selected in the options (None: all); smart meters of
+        # other accounts are neither looked up nor scraped.
+        self._wanted_accounts: frozenset[str] | None = None
         self._auth_lock = asyncio.Lock()
         self.sdpudcid: str | None = None
         # The meter's CA number, when smartliving names it.
@@ -471,7 +565,12 @@ class MyTNBClient:
         assert self.sdpudcid is not None
         return self.sdpudcid
 
-    async def async_get_data(self, start: datetime, end: datetime) -> SmartMeterData:
+    async def async_get_data(
+        self,
+        start: datetime,
+        end: datetime,
+        accounts: Collection[str] | None = None,
+    ) -> SmartMeterData:
         """Fetch usage and cost on a freshly logged-in session.
 
         Every fetch starts with a full login rather than reusing the session
@@ -480,50 +579,142 @@ class MyTNBClient:
         re-logging-in after the rejection left a running integration failing
         every poll, while a reload (which logs in before fetching) worked.
         Logging in up front sends every poll down the same path as startup.
-        """
-        await self._relogin()
-        results: dict[str, list[EnergyPoint]] = {}
-        errors = await self._fetch_metrics(_METRICS, start, end, results)
 
-        rejected = [m for m in _METRICS if isinstance(errors.get(m[0]), MyTNBAuthError)]
+        With `accounts`, only those Contract Accounts' meters (plus the
+        login's own) are scraped. When more than one meter is scraped, their
+        feeds are kept per CA (`scoped=True`); a single meter keeps the
+        login-level feed.
+        """
+        wanted = frozenset(accounts) if accounts is not None else None
+        if wanted != self._wanted_accounts:
+            self._wanted_accounts = wanted
+            self._smartmeter_paths = None
+            self._meter_infos = None
+        await self._relogin()
+        meters, scoped = await self._meters_to_fetch(accounts)
+        # key is the CA in scoped mode, None for the single login-level feed.
+        results: dict[str | None, dict[str, list[EnergyPoint]]] = {}
+        errors: dict[tuple[str | None, str], MyTNBError] = {}
+        loaded: dict[str | None, MeterInfo] = {}
+        for meter in meters:
+            key = meter.ca_number if scoped else None
+            loaded[key] = meter
+            meter_results = results.setdefault(key, {})
+            try:
+                selected = await self._select_meter(meter)
+            except (MyTNBAuthError, MyTNBConnectionError, MyTNBNoSmartMeterError) as err:
+                # One meter failing must not cost the other meters' data.
+                for metric, _ in _METRICS:
+                    errors[(key, metric)] = err
+                continue
+            loaded[key] = selected
+            for metric, err in (
+                await self._fetch_metrics(
+                    _METRICS, start, end, meter_results, selected.sdpudcid
+                )
+            ).items():
+                errors[(key, metric)] = err
+
+        rejected = [
+            item for item, err in errors.items() if isinstance(err, MyTNBAuthError)
+        ]
         if rejected:
             # TNB rejects valid sessions in stretches that can outlast the
             # retries above (issue #6). Give it a while, then log in again and
             # retry only the metrics that were rejected; keep the others.
             _LOGGER.debug(
                 "%s rejected (%s); logging in again in %.0fs",
-                ", ".join(m[0] for m in rejected),
-                "; ".join(str(errors[m[0]]) for m in rejected),
+                ", ".join(metric for _, metric in rejected),
+                "; ".join(str(errors[item]) for item in rejected),
                 _RELOGIN_DELAY,
             )
             await asyncio.sleep(_RELOGIN_DELAY)
             try:
                 await self._relogin()
             except (MyTNBAuthError, MyTNBConnectionError) as err:
-                if not results:
+                if not any(results.values()):
                     raise
                 _LOGGER.warning("Logging in again failed, keeping what was fetched: %s", err)
             else:
-                for metric, _ in rejected:
-                    del errors[metric]
-                errors.update(await self._fetch_metrics(rejected, start, end, results))
+                granularity_of = dict(_METRICS)
+                retry: dict[str | None, list[tuple[str, str | None]]] = {}
+                for key, metric in rejected:
+                    del errors[(key, metric)]
+                    retry.setdefault(key, []).append((metric, granularity_of[metric]))
+                for key, metrics in retry.items():
+                    meter = loaded[key]
+                    try:
+                        selected = await self._select_meter(meter)
+                    except (
+                        MyTNBAuthError,
+                        MyTNBConnectionError,
+                        MyTNBNoSmartMeterError,
+                    ) as err:
+                        for metric, _ in metrics:
+                            errors[(key, metric)] = err
+                        continue
+                    loaded[key] = selected
+                    meter_results = results.setdefault(key, {})
+                    for metric, err in (
+                        await self._fetch_metrics(
+                            metrics, start, end, meter_results, selected.sdpudcid
+                        )
+                    ).items():
+                        errors[(key, metric)] = err
 
-        return self._combine(results, errors)
+        return self._combine(results, errors, loaded, scoped)
 
-    @staticmethod
     def _combine(
-        results: dict[str, list[EnergyPoint]], errors: dict[str, MyTNBError]
+        self,
+        results: dict[str | None, dict[str, list[EnergyPoint]]],
+        errors: dict[tuple[str | None, str], MyTNBError],
+        loaded: dict[str | None, MeterInfo],
+        scoped: bool,
     ) -> SmartMeterData:
         """Data for the metrics that were fetched; raise if none were."""
-        if not results:
-            # Prefer an auth error, so the caller treats it as a rejection.
-            raise next(
-                (e for e in errors.values() if isinstance(e, MyTNBAuthError)),
-                next(iter(errors.values())),
+        failures = list(errors.items())
+        preferred = next(
+            (e for _, e in failures if isinstance(e, MyTNBAuthError)),
+            failures[0][1] if failures else None,
+        )
+        if scoped:
+            meters: dict[str, MeterData] = {}
+            any_success = False
+            for key, info in loaded.items():
+                if key is None:
+                    continue
+                metric_results = results.get(key, {})
+                any_success = any_success or bool(metric_results)
+                meters[key] = MeterData(
+                    ca_number=key,
+                    sdpudcid=info.sdpudcid,
+                    usage=metric_results.get("usage", []),
+                    cost=metric_results.get("cost", []),
+                )
+            if failures and not any_success and preferred is not None:
+                raise preferred
+            for (key, metric), err in failures:
+                _LOGGER.warning("Fetching %s for %s failed: %s", metric, key, err)
+            primary = next(
+                (m for m in meters.values() if m.ca_number == self.account_number),
+                next(iter(meters.values()), None),
             )
-        for metric, err in errors.items():
+            return SmartMeterData(
+                usage=primary.usage if primary else [],
+                cost=primary.cost if primary else [],
+                meters=meters,
+                scoped=True,
+            )
+
+        combined = results.get(None, {})
+        if not combined and preferred is not None:
+            # Prefer an auth error, so the caller treats it as a rejection.
+            raise preferred
+        for (_, metric), err in failures:
             _LOGGER.warning("Fetching %s failed: %s", metric, err)
-        return SmartMeterData(usage=results.get("usage", []), cost=results.get("cost", []))
+        return SmartMeterData(
+            usage=combined.get("usage", []), cost=combined.get("cost", [])
+        )
 
     async def async_get_bill(self) -> BillData:
         """Download and parse the latest bill.
@@ -604,6 +795,7 @@ class MyTNBClient:
     async def _login(self) -> None:
         """Login → SSO → smartmeter page → dashboard (sdpudcid)."""
         self.sdpudcid = None
+        self._active_path = None
         self._session.cookie_jar.clear()
         self._login_count += 1
         self._login_at = monotonic()
@@ -635,18 +827,11 @@ class MyTNBClient:
                     raise MyTNBAuthError(f"SSO handler rejected login with status {response.status}")
 
             if self._smartmeter_path is None:
-                self._smartmeter_path = await self._discover_smartmeter_path()
+                paths = await self._discover_smartmeter_paths(self._wanted_accounts)
+                self._smartmeter_paths = paths
+                self._smartmeter_path = paths[0]
 
-            async with self._session.get(f"{_ACCOUNT_BASE}{self._smartmeter_path}") as response:
-                _LOGGER.debug(
-                    "Login #%d: smartmeter page: %s",
-                    self._login_count,
-                    _describe_chain(response.history, response),
-                )
-                if response.status != 200:
-                    raise MyTNBConnectionError(
-                        f"Smartmeter page returned status {response.status}"
-                    )
+            await self._open_smartmeter_page(self._smartmeter_path)
         except aiohttp.TooManyRedirects as err:
             _LOGGER.warning(
                 "Login #%d stuck in a redirect loop: %s",
@@ -657,36 +842,274 @@ class MyTNBClient:
         except aiohttp.ClientError as err:
             raise MyTNBConnectionError(f"Login flow failed: {_safe_error(err)}") from err
 
-        self.sdpudcid = await self._fetch_sdpudcid()
+        self.sdpudcid, self.account_number = await self._fetch_dashboard_meter()
         _LOGGER.debug(
             "Login flow completed; sdpudcid=%s; %s", self.sdpudcid, self._session_state()
         )
 
-    async def _discover_smartmeter_path(self) -> str:
-        """Find the smartmeter page link on the account dashboard.
+    async def _open_smartmeter_page(self, path: str) -> None:
+        """Open a smartmeter page and hand the session over to smartliving."""
+        try:
+            async with self._session.get(f"{_ACCOUNT_BASE}{path}") as response:
+                _LOGGER.debug(
+                    "Login #%d: smartmeter page: %s",
+                    self._login_count,
+                    _describe_chain(response.history, response),
+                )
+                if response.status != 200:
+                    raise MyTNBConnectionError(
+                        f"Smartmeter page returned status {response.status}"
+                    )
+                html = await response.text()
+            handoff = _smartmeter_handoff(html)
+            if handoff is not None:
+                url, fields = handoff
+                async with self._session.post(
+                    url,
+                    data=fields,
+                    headers={
+                        **_HTML_HEADERS,
+                        "Referer": f"{_ACCOUNT_BASE}{path}",
+                        "Origin": _ACCOUNT_BASE,
+                    },
+                ) as response:
+                    _LOGGER.debug(
+                        "Login #%d: smartliving handoff for CA %s: %s",
+                        self._login_count,
+                        fields.get("CA_NO"),
+                        _describe_chain(response.history, response),
+                    )
+                    if response.status in (401, 403):
+                        raise MyTNBAuthError(
+                            f"Smartliving handoff rejected (status {response.status})"
+                        )
+                    response.raise_for_status()
+        except aiohttp.TooManyRedirects as err:
+            raise MyTNBConnectionError(
+                f"Login flow failed: {_safe_error(err)}"
+            ) from err
+        except aiohttp.ClientError as err:
+            raise MyTNBConnectionError(f"Login flow failed: {_safe_error(err)}") from err
+        self._active_path = path
 
-        Its caNo is an encrypted token, not the CA number, so it can't be
-        built from what the mobile API returns; the dashboard links to it.
-        """
+    async def _fetch_account_dashboard_html(self) -> str:
+        """Load the myaccount account dashboard HTML on the current session."""
         async with self._session.get(f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}") as response:
             if response.status in (401, 403) or "SessionExpired" in response.url.path:
                 raise MyTNBAuthError(
                     f"Account dashboard rejected (status {response.status}, {response.url.path})"
                 )
             response.raise_for_status()
-            html = await response.text()
-        paths = list(dict.fromkeys(_SMARTMETER_PATH_RE.findall(html)))
+            return await response.text()
+
+    async def _select_dashboard_account(self, selector: str) -> bool:
+        """Select an account on the account dashboard; True if it is prepaid.
+
+        The dashboard is rendered for one selected account at a time. Its
+        account list's click handler calls this endpoint (which stores the
+        selection in the session) before loading the dashboard again.
+        """
+        try:
+            async with self._session.get(
+                f"{_ACCOUNT_BASE}{_ACCOUNT_SWITCH_PATH}",
+                params={"selectedAccountID": selector},
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}",
+                    "Accept": "*/*",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+            ) as response:
+                if response.status in (401, 403) or "SessionExpired" in response.url.path:
+                    raise MyTNBAuthError(
+                        f"Account switch rejected (status {response.status}, {response.url.path})"
+                    )
+                response.raise_for_status()
+                result = (await response.text()).strip().lower()
+        except aiohttp.ClientError as err:
+            raise MyTNBConnectionError(
+                f"Account switch request failed: {_safe_error(err)}"
+            ) from err
+        return result == "true"
+
+    async def _discover_smartmeter_paths(
+        self, accounts: Collection[str] | None = None
+    ) -> list[str]:
+        """Find the smartmeter page link for each account on the login.
+
+        Each link's caNo is an encrypted token, not the CA number, so it
+        can't be built from what the mobile API returns. The account
+        dashboard renders the link only for its currently selected account
+        (the login's default), so every other account is selected in turn
+        through CheckIsPrepaymentCA and the dashboard reloaded to read its
+        link. With `accounts`, only those CAs are looked up.
+        """
+        html = await self._fetch_account_dashboard_html()
+        # The link is HTML: undo the &amp; escaping of its query string.
+        paths = list(
+            dict.fromkeys(
+                match.replace("&amp;", "&") for match in _SMARTMETER_PATH_RE.findall(html)
+            )
+        )
+        items = _parse_account_list(html)
+        selected = _SELECTED_ACCOUNT_RE.search(html)
+        original = selected.group(1) if selected else None
+        wanted = set(accounts) if accounts is not None else None
+        switched = False
+        try:
+            if len(items) > 1:
+                for selector, ca_number in items.items():
+                    if wanted is not None and ca_number not in wanted:
+                        continue
+                    if ca_number == original:
+                        # Already rendered on the first page.
+                        continue
+                    switched = True
+                    if await self._select_dashboard_account(selector):
+                        # A prepaid account has no smart meter page.
+                        continue
+                    page = await self._fetch_account_dashboard_html()
+                    match = _SMARTMETER_PATH_RE.search(page)
+                    if match is None:
+                        _LOGGER.debug("Account %s has no smart meter link", ca_number)
+                        continue
+                    path = match.group(0).replace("&amp;", "&")
+                    if path in paths:
+                        continue
+                    paths.append(path)
+        finally:
+            # Leave the session on the account it started on, which is the
+            # one the bill and account details belong to.
+            if switched:
+                original_selector = next(
+                    (sel for sel, ca in items.items() if ca == original), None
+                )
+                if original_selector is None:
+                    # The bill is fetched for whichever account is selected.
+                    _LOGGER.warning(
+                        "Could not tell which account the dashboard started on "
+                        "(read %s); the bill may be for another account",
+                        original,
+                    )
+                else:
+                    try:
+                        await self._select_dashboard_account(original_selector)
+                    except (MyTNBError, aiohttp.ClientError) as err:
+                        _LOGGER.warning(
+                            "Could not restore the dashboard's selected account: %s", err
+                        )
         if not paths:
             raise MyTNBNoSmartMeterError(
                 "Logged in, but the account dashboard links to no smart meter"
             )
         if len(paths) > 1:
-            _LOGGER.debug("%d smart meters on the account dashboard; using the first", len(paths))
-        # The link is HTML: undo the &amp; escaping of its query string.
-        return paths[0].replace("&amp;", "&")
+            _LOGGER.debug("%d smart meters on the account dashboard", len(paths))
+        return paths
 
-    async def _fetch_sdpudcid(self) -> str:
-        """Load the smartliving dashboard and extract the meter id."""
+    async def _all_smartmeter_paths(self) -> list[str]:
+        """Every smartmeter page to consider, including a configured one."""
+        if self._smartmeter_paths is not None:
+            return self._smartmeter_paths
+        try:
+            paths = await self._discover_smartmeter_paths(self._wanted_accounts)
+        except (MyTNBError, aiohttp.ClientError) as err:
+            if self._smartmeter_path is None:
+                if isinstance(err, aiohttp.ClientError):
+                    raise MyTNBConnectionError(
+                        f"Account dashboard request failed: {_safe_error(err)}"
+                    ) from err
+                raise
+            _LOGGER.debug(
+                "Could not list the smart meters on the login; using the configured one: %s",
+                err,
+            )
+            return [self._smartmeter_path]
+        if self._smartmeter_path and self._smartmeter_path not in paths:
+            paths.insert(0, self._smartmeter_path)
+        self._smartmeter_paths = paths
+        return paths
+
+    async def _discover_meters(self) -> list[MeterInfo]:
+        """Map each smart meter on the login to its CA and sdpudcid.
+
+        The smartliving dashboard names the meter's CA, so each meter's page
+        must be opened once to learn which account it belongs to. The result
+        is kept for later polls, so accounts that are not fetched are not
+        scraped again.
+        """
+        if self._meter_infos is not None:
+            return self._meter_infos
+        infos: list[MeterInfo] = []
+        seen: set[str | None] = set()
+        for path in await self._all_smartmeter_paths():
+            if path == self._smartmeter_path and self.sdpudcid is not None:
+                info = MeterInfo(self.account_number, self.sdpudcid, path)
+                if info.ca_number not in seen:
+                    seen.add(info.ca_number)
+                    infos.append(info)
+                continue
+            try:
+                await self._open_smartmeter_page(path)
+                sdpudcid, ca_number = await self._fetch_dashboard_meter()
+            except MyTNBNoSmartMeterError as err:
+                _LOGGER.debug("Smart meter page %s has no meter: %s", path, err)
+                continue
+            if ca_number in seen:
+                continue
+            seen.add(ca_number)
+            infos.append(MeterInfo(ca_number, sdpudcid, path))
+        if self._smartmeter_paths is not None:
+            # Only cache after the full list was found; a fallback stays
+            # retryable so a multi-meter login is picked up once it recovers.
+            self._meter_infos = infos
+        return infos
+
+    async def _meters_to_fetch(
+        self, accounts: Collection[str] | None
+    ) -> tuple[list[MeterInfo], bool]:
+        """The meters to scrape, and whether their feeds are CA-scoped.
+
+        Scoped depends only on how many meters are scraped, never on whether
+        a selection is saved: unticking an account must not move a
+        single-meter login's statistics to another id.
+        """
+        infos = await self._discover_meters()
+        primary = [info for info in infos if info.path == self._smartmeter_path]
+        if accounts is not None:
+            wanted = set(accounts)
+            infos = [
+                info
+                for info in infos
+                if info.ca_number in wanted or info.path == self._smartmeter_path
+            ]
+        if len(infos) <= 1:
+            return infos, False
+        if any(info.ca_number is None for info in infos):
+            # Per-CA feeds need every meter's CA; fall back to the login's own.
+            _LOGGER.debug(
+                "Smartliving did not name every meter's account; scraping only the login's meter"
+            )
+            return primary or infos[:1], False
+        return infos, True
+
+    async def _select_meter(self, meter: MeterInfo) -> MeterInfo:
+        """Make one meter the session's active one; return its current ids."""
+        if meter.path == self._active_path:
+            if meter.path == self._smartmeter_path and self.sdpudcid is not None:
+                return MeterInfo(self.account_number, self.sdpudcid, meter.path)
+            return meter
+        await self._open_smartmeter_page(meter.path)
+        sdpudcid, ca_number = await self._fetch_dashboard_meter()
+        selected = MeterInfo(ca_number or meter.ca_number, sdpudcid, meter.path)
+        if self._meter_infos is not None:
+            self._meter_infos = [
+                selected if info.path == meter.path else info
+                for info in self._meter_infos
+            ]
+        return selected
+
+    async def _fetch_dashboard_meter(self) -> tuple[str, str | None]:
+        """Load the smartliving dashboard and extract (meter id, CA number)."""
         account_page = False
         trace = "(no response)"
         for attempt in range(_SESSION_LAG_RETRIES):
@@ -727,9 +1150,8 @@ class MyTNBClient:
                 raise MyTNBConnectionError(f"Dashboard request failed: {_safe_error(err)}") from err
 
             if match := _SDPUDCID_RE.search(text):
-                if number := _ACCOUNT_NUMBER_RE.search(text):
-                    self.account_number = number.group(1)
-                return match.group(1)
+                number = _ACCOUNT_NUMBER_RE.search(text)
+                return match.group(1), number.group(1) if number else None
 
             account_page = bool(_ACCOUNT_MARKER_RE.search(text))
             _LOGGER.debug(
@@ -764,6 +1186,7 @@ class MyTNBClient:
         start: datetime,
         end: datetime,
         results: dict[str, list[EnergyPoint]],
+        sdpudcid: str | None = None,
     ) -> dict[str, MyTNBError]:
         """Fetch each metric into `results`; return the errors by metric.
 
@@ -772,16 +1195,24 @@ class MyTNBClient:
         errors: dict[str, MyTNBError] = {}
         for metric, granularity in metrics:
             try:
-                results[metric] = await self._fetch_metric(metric, granularity, start, end)
+                results[metric] = await self._fetch_metric(
+                    metric, granularity, start, end, sdpudcid
+                )
             except (MyTNBAuthError, MyTNBConnectionError) as err:
                 errors[metric] = err
         return errors
 
     async def _fetch_metric(
-        self, metric: str, granularity: str | None, start: datetime, end: datetime
+        self,
+        metric: str,
+        granularity: str | None,
+        start: datetime,
+        end: datetime,
+        sdpudcid: str | None = None,
     ) -> list[EnergyPoint]:
         """Arm and query the timeseries endpoint for one metric."""
-        if self.sdpudcid is None:
+        meter_id = sdpudcid or self.sdpudcid
+        if meter_id is None:
             raise MyTNBAuthError("Not authenticated")
 
         headers = {
@@ -798,7 +1229,7 @@ class MyTNBClient:
         params: dict[str, str] = {
             "metric": metric,
             "view": "BILL",
-            "sdpudcid": self.sdpudcid,
+            "sdpudcid": meter_id,
             "start": start.strftime(_REQUEST_DATE_FORMAT),
             "end": end.strftime(_REQUEST_DATE_FORMAT),
         }

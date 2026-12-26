@@ -39,7 +39,24 @@ This sets the myaccount session cookies.
 GET https://myaccount.mytnb.com.my/AccountManagement/IndividualDashboard
 ```
 
-The account dashboard's **View Energy Usage** link points to:
+The account dashboard's **View Energy Usage** links point to:
+
+```
+/AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
+```
+
+Only the currently selected account's link is rendered on the page. The
+account dropdown lists every account on the login as
+`<li id="<selector>" class="list-group-item accountListItem">` with the CA in
+its title; selecting an account calls:
+
+```
+GET /AccountManagement/IndividualDashboard/CheckIsPrepaymentCA?selectedAccountID=<selector>
+```
+
+which stores the selection in the session cookie (and answers `true` for a
+prepaid account, which has no smart meter page). Loading the dashboard again
+then renders that account's **View Energy Usage** link:
 
 ```
 /AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
@@ -47,7 +64,9 @@ The account dashboard's **View Energy Usage** link points to:
 
 `caNo` is an encrypted 50-character token, not the account number, so it can
 only be read from this page. The HTML escapes the link's `&` as `&amp;`.
-There's no such link if the account has no smart meter.
+There's no such link if the account has no smart meter. The integration
+selects each wanted account in turn and restores the original selection
+afterwards.
 
 ## 4. Open the smart meter page
 
@@ -55,7 +74,17 @@ There's no such link if the account has no smart meter.
 GET https://myaccount.mytnb.com.my/AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
 ```
 
-This carries the session over to `smartliving.myaccount.mytnb.com.my`.
+The page holds a hidden form the browser auto-submits to hand the session
+over to smartliving, naming the account:
+
+```
+POST https://smartliving.myaccount.mytnb.com.my/login?renew
+USERTOKEN=<hidden token>&CA_NO=<12-digit CA>
+```
+
+Without this POST, smartliving keeps showing whichever meter it last had, so
+on a multi-account login it stays on the first account. The integration
+reads the form and posts it before loading the smartliving dashboard.
 
 ## 5. Get the meter id
 
@@ -68,6 +97,14 @@ The page embeds:
 - `"sdpudcid":"<digits>"`: the meter id that the data requests need.
 - `accountnumber=<12 digits>`: the meter's Contract Account (CA), the same
   number the myTNB app uses.
+
+For a login with several smart meters, each meter's own smart meter page is
+opened before its dashboard, so the session selects that account and the
+dashboard names its CA and meter id. Only accounts selected in the
+integration's options (plus the login's own meter) are scraped; the login's own
+smart meter is always stored under `mytnb:usage_<meter>` /
+`mytnb:cost_<meter>`, and other selected accounts with a smart meter get
+`mytnb:usage_<ca>` / `mytnb:cost_<ca>`.
 
 The smartliving firewall rejects requests without browser-like headers (`Host`,
 `Accept`, `Accept-Encoding`, `Accept-Language`, `User-Agent`). Since 11 December
