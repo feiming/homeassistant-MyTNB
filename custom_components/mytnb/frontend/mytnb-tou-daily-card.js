@@ -18,6 +18,14 @@ const mytnbEsc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 class MyTNBTouDailyCard extends HTMLElement {
+  // Prefills the card picker with the first account found.
+  static getStubConfig(hass) {
+    const match = Object.keys(hass?.states || {}).find(
+      (id) => id.startsWith("sensor.mytnb_") && id.endsWith("_latest_daily_usage")
+    );
+    return match ? { entity_prefix: match.slice(0, -"_latest_daily_usage".length) } : {};
+  }
+
   constructor() {
     super();
     this._mode = "grouped";

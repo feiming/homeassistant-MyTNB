@@ -4,7 +4,7 @@
  *
  * Usage:
  *   type: custom:mytnb-energy-card
- *   entity_prefix: sensor.mytnb_home
+ *   entity_prefix: sensor.mytnb_home   # optional; auto-detects if omitted
  *   title: Home Energy Analytics
  *
  * Adapted from sumanwhite666/homeassistant-MyTNB (MIT licence).
@@ -14,15 +14,26 @@
 const mytnbEsc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+// The first MyTNB account's sensor prefix, e.g. sensor.mytnb_home.
+const mytnbFindPrefix = (hass, suffix) => {
+  const match = Object.keys(hass?.states || {}).find(
+    (id) => id.startsWith("sensor.mytnb_") && id.endsWith(`_${suffix}`)
+  );
+  return match ? match.slice(0, -`_${suffix}`.length) : "";
+};
+
 class MyTNBEnergyCard extends HTMLElement {
+  // Prefills the card picker with the first account found.
+  static getStubConfig(hass) {
+    const prefix = mytnbFindPrefix(hass, "latest_daily_usage");
+    return prefix ? { entity_prefix: prefix } : {};
+  }
+
   setConfig(config) {
-    if (!config || !config.entity_prefix) {
-      throw new Error("Please define 'entity_prefix' (e.g. sensor.mytnb_home)");
-    }
     this._config = {
       days: 21,
       title: "",
-      ...config,
+      ...(config || {}),
     };
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" });
@@ -38,9 +49,16 @@ class MyTNBEnergyCard extends HTMLElement {
     this._render();
   }
 
+  // The configured prefix if its sensors exist, else the first account's.
+  _resolvePrefix() {
+    const prefix = this._config?.entity_prefix;
+    if (prefix && this._hass?.states?.[`${prefix}_latest_daily_usage`]) return prefix;
+    return mytnbFindPrefix(this._hass, "latest_daily_usage") || prefix || "";
+  }
+
   _s(suffix) {
-    const id = `${this._config.entity_prefix}_${suffix}`;
-    return this._hass?.states?.[id] || null;
+    if (!this._prefix) return null;
+    return this._hass?.states?.[`${this._prefix}_${suffix}`] || null;
   }
 
   _num(suffix, fallback = "—", digits = 2) {
@@ -161,6 +179,18 @@ class MyTNBEnergyCard extends HTMLElement {
 
   _render() {
     if (!this._hass || !this._config) return;
+    this._prefix = this._resolvePrefix();
+    if (!this._prefix) {
+      this.shadowRoot.innerHTML = `
+        <ha-card header="${mytnbEsc(this._config.title || "myTNB Energy")}">
+          <div class="card-content">
+            No MyTNB account sensors found. Set <code>entity_prefix</code> to an
+            account's sensor prefix, e.g. <code>sensor.mytnb_home</code> for
+            <code>sensor.mytnb_home_latest_daily_usage</code>.
+          </div>
+        </ha-card>`;
+      return;
+    }
     const curUsage = this._s("current_cycle_usage");
     const latestDaily = this._s("latest_daily_usage");
     const avgSensor = this._s("daily_average_usage");
