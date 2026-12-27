@@ -111,11 +111,12 @@ _REDIRECT_BACKOFF_BASE = 2.0
 # After the retries above, wait this long before logging in again and
 # retrying just the rejected metrics: TNB's bad stretches can last minutes,
 # outlasting the retries (issue #6). The poll stays in progress meanwhile.
-# The whole poll must finish within Home Assistant's 300 s setup timeout,
-# or the first refresh is cancelled and the entry is not retried. A poll
-# spends up to ~110 s besides this wait (retries before and after it, the
-# bill and the mobile API), so the wait is kept to 120 s; a stretch that
-# outlasts it is picked up by the next poll.
+# The first refresh, and with it the entry's setup, waits on this too. Setup
+# no longer runs while Home Assistant starts (issue #18), so this doesn't
+# hold up startup, but a reload or a new entry stays "initializing" until
+# the poll ends. A poll spends up to ~110 s besides this wait (retries
+# before and after it, the bill and the mobile API), so the wait is kept to
+# 120 s; a stretch that outlasts it is picked up by the next poll.
 _RELOGIN_DELAY = 120.0
 
 # A session this recent (seconds since login) is reused for the bill instead
