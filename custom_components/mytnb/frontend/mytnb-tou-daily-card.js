@@ -18,6 +18,14 @@ const mytnbEsc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 class MyTNBTouDailyCard extends HTMLElement {
+  // Prefills the card picker with the first account found.
+  static getStubConfig(hass) {
+    const match = Object.keys(hass?.states || {}).find(
+      (id) => id.startsWith("sensor.mytnb_") && id.endsWith("_latest_daily_usage")
+    );
+    return match ? { entity_prefix: match.slice(0, -"_latest_daily_usage".length) } : {};
+  }
+
   constructor() {
     super();
     this._mode = "grouped";
@@ -296,10 +304,14 @@ class MyTNBTouDailyCard extends HTMLElement {
   }
 }
 
-customElements.define("mytnb-tou-daily-card", MyTNBTouDailyCard);
-window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "mytnb-tou-daily-card",
-  name: "myTNB ToU Peak vs Non-Peak Daily Card",
-  description: "Graphical daily comparison of Time-of-Use Peak vs Non-Peak (Off-Peak) energy usage and cost.",
-});
+// Loaded by the integration and possibly also by an old manual
+// /local/ resource: define the card only once.
+if (!customElements.get("mytnb-tou-daily-card")) {
+  customElements.define("mytnb-tou-daily-card", MyTNBTouDailyCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "mytnb-tou-daily-card",
+    name: "myTNB ToU Peak vs Non-Peak Daily Card",
+    description: "Graphical daily comparison of Time-of-Use Peak vs Non-Peak (Off-Peak) energy usage and cost.",
+  });
+}

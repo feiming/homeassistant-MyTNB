@@ -20,6 +20,14 @@ const mytnbEsc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 class MyTNBTouVsGeneralCard extends HTMLElement {
+  // Prefills the card picker with the first account found.
+  static getStubConfig(hass) {
+    const match = Object.keys(hass?.states || {}).find(
+      (id) => id.startsWith("sensor.mytnb_") && id.endsWith("_last_billed_month_usage")
+    );
+    return match ? { entity_prefix: match.slice(0, -"_last_billed_month_usage".length) } : {};
+  }
+
   setConfig(config) {
     this._config = {
       months: 6,
@@ -315,10 +323,14 @@ class MyTNBTouVsGeneralCard extends HTMLElement {
   }
 }
 
-customElements.define("mytnb-tou-vs-general-card", MyTNBTouVsGeneralCard);
-window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "mytnb-tou-vs-general-card",
-  name: "myTNB Monthly ToU vs General Tariff Card",
-  description: "Compares past 6 months electricity cost under TNB ToU Tariff vs General Tariff.",
-});
+// Loaded by the integration and possibly also by an old manual
+// /local/ resource: define the card only once.
+if (!customElements.get("mytnb-tou-vs-general-card")) {
+  customElements.define("mytnb-tou-vs-general-card", MyTNBTouVsGeneralCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "mytnb-tou-vs-general-card",
+    name: "myTNB Monthly ToU vs General Tariff Card",
+    description: "Compares past 6 months electricity cost under TNB ToU Tariff vs General Tariff.",
+  });
+}
