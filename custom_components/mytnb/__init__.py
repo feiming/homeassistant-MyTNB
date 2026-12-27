@@ -9,8 +9,8 @@ from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import (
     async_create_clientsession,
     async_get_clientsession,
@@ -73,6 +73,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: MyTNBConfigEntry) -> bool:
     """Set up Tenaga Nasional from a config entry."""
+    if hass.state is not CoreState.running:
+        # The first refresh logs in to TNB, which often rejects new sessions
+        # for minutes (issue #6); awaiting it here held up Home Assistant's
+        # startup, and every automation with it (issue #18). Raised before
+        # starting, Home Assistant sets the entry up again once it has
+        # started, so the login runs in the background. Reloads and new
+        # entries (Home Assistant already running) are set up straight away.
+        raise ConfigEntryNotReady("Waiting until Home Assistant has started")
+
     # A dedicated (non-shared) session so the portal's cookies stay isolated.
     # HA auto-detaches this session on HA shutdown or when this entry is
     # unloaded/reloaded, so we must not close it ourselves.

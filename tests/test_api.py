@@ -869,12 +869,14 @@ async def test_missing_original_account_warns_after_switching(
     assert "Could not tell which account the dashboard started on" in caplog.text
 
 
-def test_worst_case_waits_fit_home_assistant_setup_timeout():
-    """A first refresh still running after 300 s is cancelled and not retried.
+def test_worst_case_first_refresh_stays_short():
+    """Worst case, a reload or a new entry finishes setting up in about 5 minutes.
 
-    Worst case: usage is rejected through every backoff, the relogin wait,
-    then every backoff again. That leaves well over 100 s for the requests
-    themselves, the bill and the mobile API.
+    Setup no longer runs while Home Assistant starts (issue #18), so this no
+    longer holds up startup; it bounds how long the entry shows as
+    initializing. Worst case: usage is rejected through every backoff, the
+    relogin wait, then every backoff again, which leaves well over 100 s of
+    a 300 s budget for the requests themselves, the bill and the mobile API.
     """
     from conftest import REAL_REDIRECT_BACKOFF_BASE, REAL_RELOGIN_DELAY
 
